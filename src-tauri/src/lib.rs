@@ -1,7 +1,9 @@
 mod commands;
+mod daily;
 mod protocol;
 mod storage;
 
+use daily::bridge::{self, SharedBridgeState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -13,6 +15,7 @@ pub struct AppState {
     pub workspace_roots: Mutex<Vec<PathBuf>>,
     pub doc_paths: Mutex<HashMap<String, PathBuf>>,
     pub pending_open_file: Mutex<Option<PathBuf>>,
+    pub daily_bridge: SharedBridgeState,
 }
 
 impl Default for AppState {
@@ -21,6 +24,7 @@ impl Default for AppState {
             workspace_roots: Mutex::new(Vec::new()),
             doc_paths: Mutex::new(HashMap::new()),
             pending_open_file: Mutex::new(None),
+            daily_bridge: bridge::new_shared_state(),
         }
     }
 }
@@ -62,8 +66,19 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
-            app.handle()
-                .plugin(tauri_plugin_updater::Builder::new().build())?;
+            {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+
+                let data_dir = app
+                    .path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("show-worker"))
+                    .join("daily-bridge");
+                let res_dir = app.path().resource_dir().ok();
+                let bridge_state = app.state::<AppState>().daily_bridge.clone();
+                bridge::start_bridge_server(app.handle().clone(), bridge_state, data_dir, res_dir);
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -89,6 +104,15 @@ pub fn run() {
             commands::doc_export_html,
             commands::check_github_latest_release,
             commands::open_external_url,
+            commands::daily_scan_conversations,
+            commands::daily_build_prompt,
+            commands::daily_import_gpt_json,
+            commands::daily_add_manual_gpt,
+            commands::daily_delete_gpt_session,
+            commands::daily_get_bridge_info,
+            commands::daily_queue_gemini_prompt,
+            commands::daily_save_report,
+            commands::daily_open_extension_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShowWorker application");

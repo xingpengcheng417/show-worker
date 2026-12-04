@@ -1,0 +1,506 @@
+use super::gpt::{self, BridgeGptConversationInput};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
+
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingGeminiPrompt {
+    pub prompt_id: String,
+    pub date_label: String,
+    pub prompt: String,
+    pub auto_submit: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingDailyReport {
+    pub id: String,
+    pub date_label: String,
+    pub markdown: String,
+    pub source_url: Option<String>,
+    pub received_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBridgeInfo {
+    pub running: bool,
+    pub port: u16,
+    pub token: String,
+    pub extension_dir: Option<String>,
+    pub has_pending_prompt: bool,
+    pub last_gpt_sync_at: Option<String>,
+    pub latest_report: Option<IncomingDailyReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GptSyncedEvent {
+    synced_count: usize,
+    synced_at: String,
+}
+
+#[derive(Debug, Default)]
+pub struct DailyBridgeRuntime {
+    pub running: bool,
+    pub port: u16,
+    pub token: String,
+    pub gpt_store_path: PathBuf,
+    pub extension_dir: Option<PathBuf>,
+    pub pending_prompt: Option<PendingGeminiPrompt>,
+    pub last_gpt_sync_at: Option<String>,
+    pub latest_report: Option<IncomingDailyReport>,
+}
+
+pub type SharedBridgeState = Arc<Mutex<DailyBridgeRuntime>>;
+
+pub fn new_shared_state() -> SharedBridgeState {
+    Arc::new(Mutex::new(DailyBridgeRuntime::default()))
+}
+
+fn generate_random_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let stack_addr = (&nanos as *const u128) as usize;
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(stack_addr.to_le_bytes());
+    hasher.update(b"showworker-local-bridge-v1");
+    let digest = hasher.finalize();
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn load_or_create_token(data_dir: &Path) -> String {
+    let token_path = data_dir.join("token.txt");
+    if let Ok(existing) = fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return trimmed.to_string();
+        }
+    }
+    let token = generate_random_token();
+    let _ = fs::create_dir_all(data_dir);
+    let _ = fs::write(&token_path, &token);
+    token
+}
+
+pub fn resolve_extension_dir(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("browser-extension"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("browser-extension"));
+            if let Some(p1) = exe_dir.parent() {
+                candidates.push(p1.join("browser-extension"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("browser-extension"));
+                    if let Some(p3) = p2.parent() {
+                        candidates.push(p3.join("browser-extension"));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("browser-extension"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("browser-extension"));
+        }
+    }
+
+    for cand in candidates {
+        if cand.join("manifest.json").is_file() {
+            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    None
+}
+
+pub fn start_bridge_server(
+    app_handle: AppHandle,
+    state: SharedBridgeState,
+    data_dir: PathBuf,
+    resource_dir: Option<PathBuf>,
+) {
+    let _ = fs::create_dir_all(&data_dir);
+    let token = load_or_create_token(&data_dir);
+    let gpt_store_path = data_dir.join("gpt-sessions.json");
+    let extension_dir = resolve_extension_dir(resource_dir);
+
+    let mut bound_listener: Option<(TcpListener, u16)> = None;
+    for port in 27182u16..=27192u16 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            bound_listener = Some((listener, port));
+            break;
+        }
+    }
+
+    if let Ok(mut rt) = state.lock() {
+        rt.token = token;
+        rt.gpt_store_path = gpt_store_path;
+        rt.extension_dir = extension_dir;
+        if let Some((_, port)) = &bound_listener {
+            rt.running = true;
+            rt.port = *port;
+        }
+    }
+
+    let Some((listener, _port)) = bound_listener else {
+        return;
+    };
+
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            let state_clone = Arc::clone(&state);
+            let handle_clone = app_handle.clone();
+            thread::spawn(move || {
+                handle_connection(stream, state_clone, handle_clone);
+            });
+        }
+    });
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin == "https://gemini.google.com"
+        || origin == "https://chatgpt.com"
+        || origin == "https://chat.openai.com"
+        || origin.starts_with("http://localhost:")
+        || origin.starts_with("http://127.0.0.1:")
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end - 4]);
+    let mut lines = header_str.lines();
+    let request_line = lines.next()?.trim();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_uppercase();
+    let raw_target = parts.next()?;
+    let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return None;
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+
+    Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn send_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    origin: Option<&str>,
+    body: &str,
+) {
+    let mut resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(orig) = origin {
+        if is_allowed_origin(orig) {
+            resp.push_str(&format!("Access-Control-Allow-Origin: {orig}\r\n"));
+            resp.push_str("Vary: Origin\r\n");
+        }
+    }
+    resp.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+    resp.push_str("Access-Control-Allow-Headers: Content-Type, X-ShowWorker-Token\r\n");
+    resp.push_str("Access-Control-Allow-Private-Network: true\r\n");
+    resp.push_str("\r\n");
+    resp.push_str(body);
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptConsumedPayload {
+    prompt_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GptPushPayload {
+    conversations: Vec<BridgeGptConversationInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportPushPayload {
+    markdown: String,
+    date_label: Option<String>,
+    source_url: Option<String>,
+}
+
+fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle: AppHandle) {
+    let Some(req) = read_http_request(&mut stream) else {
+        return;
+    };
+    let origin = req.headers.get("origin").map(String::as_str);
+
+    if req.method == "OPTIONS" {
+        send_http_response(&mut stream, 204, "No Content", origin, "");
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/api/bridge/health" {
+        let payload = if let Ok(rt) = state.lock() {
+            serde_json::json!({
+                "ok": true,
+                "app": "ShowWorker",
+                "port": rt.port,
+                "hasPendingPrompt": rt.pending_prompt.is_some(),
+                "lastGptSyncAt": rt.last_gpt_sync_at,
+            })
+        } else {
+            serde_json::json!({ "ok": false })
+        };
+        send_http_response(&mut stream, 200, "OK", origin, &payload.to_string());
+        return;
+    }
+
+    // 其余端点必须通过配对 Token 鉴权
+    let provided_token = req
+        .headers
+        .get("x-showworker-token")
+        .map(String::as_str)
+        .unwrap_or("");
+    let expected_token = state
+        .lock()
+        .map(|rt| rt.token.clone())
+        .unwrap_or_default();
+    if expected_token.is_empty() || provided_token != expected_token {
+        send_http_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            origin,
+            r#"{"ok":false,"error":"Token 无效，请在 ShowWorker 日报界面复制配对 Token 并填入扩展设置"}"#,
+        );
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/bridge/pending-prompt") => {
+            let pending = state.lock().ok().and_then(|rt| rt.pending_prompt.clone());
+            let body = serde_json::json!({ "ok": true, "pendingPrompt": pending }).to_string();
+            send_http_response(&mut stream, 200, "OK", origin, &body);
+        }
+        ("POST", "/api/bridge/prompt-consumed") => {
+            let parsed = serde_json::from_slice::<PromptConsumedPayload>(&req.body);
+            match parsed {
+                Ok(p) => {
+                    if let Ok(mut rt) = state.lock() {
+                        if rt
+                            .pending_prompt
+                            .as_ref()
+                            .map(|cur| cur.prompt_id == p.prompt_id)
+                            .unwrap_or(false)
+                        {
+                            rt.pending_prompt = None;
+                        }
+                    }
+                    send_http_response(&mut stream, 200, "OK", origin, r#"{"ok":true}"#);
+                }
+                Err(e) => {
+                    let body = serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();
+                    send_http_response(&mut stream, 400, "Bad Request", origin, &body);
+                }
+            }
+        }
+        ("POST", "/api/bridge/gpt-conversations") => {
+            let parsed = serde_json::from_slice::<GptPushPayload>(&req.body);
+            match parsed {
+                Ok(payload) => {
+                    let normalized = gpt::normalize_bridge_inputs(payload.conversations);
+                    let store_path = state
+                        .lock()
+                        .map(|rt| rt.gpt_store_path.clone())
+                        .unwrap_or_default();
+                    match gpt::upsert_conversations(&store_path, normalized) {
+                        Ok(count) => {
+                            let synced_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                            if let Ok(mut rt) = state.lock() {
+                                rt.last_gpt_sync_at = Some(synced_at.clone());
+                            }
+                            let _ = app_handle.emit(
+                                "showworker://daily-gpt-synced",
+                                GptSyncedEvent {
+                                    synced_count: count,
+                                    synced_at: synced_at.clone(),
+                                },
+                            );
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "syncedCount": count,
+                                "syncedAt": synced_at
+                            })
+                            .to_string();
+                            send_http_response(&mut stream, 200, "OK", origin, &body);
+                        }
+                        Err(e) => {
+                            let body = serde_json::json!({ "ok": false, "error": e }).to_string();
+                            send_http_response(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                origin,
+                                &body,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    let body = serde_json::json!({ "ok": false, "error": format!("JSON 解析失败: {e}") }).to_string();
+                    send_http_response(&mut stream, 400, "Bad Request", origin, &body);
+                }
+            }
+        }
+        ("POST", "/api/bridge/daily-report") => {
+            let parsed = serde_json::from_slice::<ReportPushPayload>(&req.body);
+            match parsed {
+                Ok(payload) => {
+                    let trimmed = payload.markdown.trim();
+                    if trimmed.is_empty() {
+                        send_http_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            origin,
+                            r#"{"ok":false,"error":"日报内容为空"}"#,
+                        );
+                        return;
+                    }
+                    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    let date_label = payload
+                        .date_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+                    let report = IncomingDailyReport {
+                        id: format!("report-{}", Local::now().timestamp_millis()),
+                        date_label,
+                        markdown: trimmed.to_string(),
+                        source_url: payload.source_url,
+                        received_at: now_str,
+                    };
+                    if let Ok(mut rt) = state.lock() {
+                        rt.latest_report = Some(report.clone());
+                    }
+                    let _ = app_handle.emit("showworker://daily-report-received", &report);
+                    let body = serde_json::json!({ "ok": true, "reportId": report.id }).to_string();
+                    send_http_response(&mut stream, 200, "OK", origin, &body);
+                }
+                Err(e) => {
+                    let body = serde_json::json!({ "ok": false, "error": format!("JSON 解析失败: {e}") }).to_string();
+                    send_http_response(&mut stream, 400, "Bad Request", origin, &body);
+                }
+            }
+        }
+        _ => {
+            send_http_response(
+                &mut stream,
+                404,
+                "Not Found",
+                origin,
+                r#"{"ok":false,"error":"Not Found"}"#,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_allows_only_expected_origins() {
+        assert!(is_allowed_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(is_allowed_origin("https://gemini.google.com"));
+        assert!(is_allowed_origin("https://chatgpt.com"));
+        assert!(!is_allowed_origin("https://evil.example.com"));
+    }
+
+    #[test]
+    fn token_generation_is_hex_32_chars() {
+        let t = generate_random_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+}

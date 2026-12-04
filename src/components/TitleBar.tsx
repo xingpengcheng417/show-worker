@@ -10,6 +10,7 @@ import {
   PanelLeft,
   Plus,
   Save,
+  Sparkles,
   Type,
   X,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ interface TitleBarProps {
   onToggleFocus: () => void;
   onToggleTypewriter: () => void;
   onChangeTheme: (theme: ThemeId) => void;
+  onOpenDailyReport: () => void;
   onOpenAbout: () => void;
 }
 
@@ -52,6 +54,7 @@ export function TitleBar({
   onToggleFocus,
   onToggleTypewriter,
   onChangeTheme,
+  onOpenDailyReport,
   onOpenAbout,
 }: TitleBarProps) {
   const isApple = isApplePlatform(platform);
@@ -236,6 +239,20 @@ export function TitleBar({
           <option value="night-slate">深夜黑</option>
           <option value="system">跟随系统</option>
         </select>
+
+        <button
+          type="button"
+          onClick={onOpenDailyReport}
+          className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium cursor-pointer hover:opacity-85"
+          style={{
+            backgroundColor: 'var(--accent-soft)',
+            color: 'var(--accent-primary)',
+          }}
+          title="拉取本地反重力 / Codex / GPT 对话并生成日报"
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">AI 日报</span>
+        </button>
 
         <button
           type="button"

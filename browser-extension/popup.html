@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>ShowWorker 日报桥接助手</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        font-size: 12px;
+        color: #1f2329;
+        background: #ffffff;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .logo {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background: #2563eb;
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 12px;
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #f3f4f6;
+        color: #646a73;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #9ca3af;
+      }
+      .status.ok {
+        background: #ecfdf5;
+        color: #047857;
+      }
+      .status.ok .dot {
+        background: #10b981;
+      }
+      .status.err {
+        background: #fef2f2;
+        color: #b91c1c;
+      }
+      .status.err .dot {
+        background: #ef4444;
+      }
+      label {
+        display: block;
+        color: #646a73;
+        margin-bottom: 4px;
+        font-weight: 500;
+      }
+      input {
+        width: 100%;
+        padding: 7px 9px;
+        border-radius: 8px;
+        border: 1px solid #d1d5db;
+        font-size: 12px;
+        margin-bottom: 10px;
+        outline: none;
+      }
+      input:focus {
+        border-color: #2563eb;
+      }
+      .btn {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: none;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        background: #2563eb;
+        color: #ffffff;
+      }
+      .btn:hover {
+        opacity: 0.92;
+      }
+      .links {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .btn-secondary {
+        padding: 7px 8px;
+        border-radius: 8px;
+        border: 1px solid #e5e7eb;
+        background: #f9fafb;
+        color: #1f2329;
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: center;
+      }
+      .btn-secondary:hover {
+        background: #f3f4f6;
+      }
+      .msg {
+        margin-top: 8px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: #646a73;
+        min-height: 16px;
+      }
+      .tip {
+        margin-top: 10px;
+        padding: 8px;
+        border-radius: 8px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        color: #475569;
+        font-size: 11px;
+        line-height: 1.5;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">
+        <span class="logo">S</span>
+        <span>ShowWorker 桥接</span>
+      </div>
+      <span id="statusBadge" class="status">
+        <span class="dot"></span>
+        <span id="statusText">检测中</span>
+      </span>
+    </div>
+
+    <label for="portInput">本地监听端口（默认 27182）</label>
+    <input id="portInput" type="number" min="1024" max="65535" value="27182" />
+
+    <label for="tokenInput">配对 Token（从 ShowWorker「AI 日报」复制）</label>
+    <input id="tokenInput" type="password" placeholder="粘贴 32 位配对 Token" />
+
+    <button id="saveBtn" class="btn" type="button">保存配置并测试连接</button>
+
+    <div class="links">
+      <button id="openGeminiBtn" class="btn-secondary" type="button">打开 Gemini</button>
+      <button id="openGptBtn" class="btn-secondary" type="button">打开 ChatGPT</button>
+    </div>
+
+    <div id="msgBox" class="msg"></div>
+
+    <div class="tip">
+      提示：ChatGPT 桌面端与网页端同账号云端同步，在 chatgpt.com 页面点击右下角胶囊即可同步今日全部对话到 ShowWorker。
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

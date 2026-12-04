@@ -1,9 +1,15 @@
+use crate::daily::bridge::{DailyBridgeInfo, PendingGeminiPrompt};
+use crate::daily::{
+    self, BuildDailyPromptPayload, ConversationSource, DailyConversation, DailyPromptResult,
+    DailyScanResult,
+};
 use crate::storage::desktop::DesktopFsAdapter;
 use crate::storage::{
     normalize_path_str, AssetPolicy, DocReadPayload, FileNode, OpenFileContextResult, SearchHit,
     StorageAdapter, Workspace, WriteDocPayload, WriteDocResult,
 };
 use crate::AppState;
+use chrono::Local;
 use std::fs;
 use std::path::PathBuf;
 use tauri::{Manager, State};
@@ -328,6 +334,200 @@ pub fn doc_export_html(
     );
     fs::write(&out_file, html.as_bytes()).map_err(|e| format!("写入 HTML 失败: {e}"))?;
     Ok(out_file.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn daily_scan_conversations(
+    start_date: String,
+    end_date: String,
+    sources: Vec<ConversationSource>,
+    state: State<'_, AppState>,
+) -> Result<DailyScanResult, String> {
+    let store_path = state
+        .daily_bridge
+        .lock()
+        .map(|rt| rt.gpt_store_path.clone())
+        .map_err(|_| "无法访问日报服务状态".to_string())?;
+    daily::scan_all_sources(&start_date, &end_date, &sources, &store_path)
+}
+
+#[tauri::command]
+pub fn daily_build_prompt(payload: BuildDailyPromptPayload) -> DailyPromptResult {
+    daily::sanitizer::build_daily_prompt(&payload)
+}
+
+#[tauri::command]
+pub fn daily_import_gpt_json(
+    file_path: String,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let store_path = state
+        .daily_bridge
+        .lock()
+        .map(|rt| rt.gpt_store_path.clone())
+        .map_err(|_| "无法访问日报服务状态".to_string())?;
+    daily::gpt::import_chatgpt_export_file(&store_path, &PathBuf::from(file_path))
+}
+
+#[tauri::command]
+pub fn daily_add_manual_gpt(
+    title: String,
+    project_name: String,
+    date: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<DailyConversation, String> {
+    let store_path = state
+        .daily_bridge
+        .lock()
+        .map(|rt| rt.gpt_store_path.clone())
+        .map_err(|_| "无法访问日报服务状态".to_string())?;
+    daily::gpt::add_manual_note(&store_path, &title, &project_name, &date, &content)
+}
+
+#[tauri::command]
+pub fn daily_delete_gpt_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let store_path = state
+        .daily_bridge
+        .lock()
+        .map(|rt| rt.gpt_store_path.clone())
+        .map_err(|_| "无法访问日报服务状态".to_string())?;
+    daily::gpt::delete_conversation(&store_path, &session_id)
+}
+
+#[tauri::command]
+pub fn daily_get_bridge_info(state: State<'_, AppState>) -> Result<DailyBridgeInfo, String> {
+    let rt = state
+        .daily_bridge
+        .lock()
+        .map_err(|_| "无法访问桥接服务状态".to_string())?;
+    Ok(DailyBridgeInfo {
+        running: rt.running,
+        port: rt.port,
+        token: rt.token.clone(),
+        extension_dir: rt
+            .extension_dir
+            .as_ref()
+            .map(|p| normalize_path_str(p)),
+        has_pending_prompt: rt.pending_prompt.is_some(),
+        last_gpt_sync_at: rt.last_gpt_sync_at.clone(),
+        latest_report: rt.latest_report.clone(),
+    })
+}
+
+#[tauri::command]
+pub fn daily_queue_gemini_prompt(
+    date_label: String,
+    prompt: String,
+    auto_submit: bool,
+    open_browser: bool,
+    state: State<'_, AppState>,
+) -> Result<PendingGeminiPrompt, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err("待发送的日报 Prompt 不能为空".to_string());
+    }
+    let item = PendingGeminiPrompt {
+        prompt_id: format!("prompt-{}", Local::now().timestamp_millis()),
+        date_label,
+        prompt: trimmed.to_string(),
+        auto_submit,
+        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    };
+    if let Ok(mut rt) = state.daily_bridge.lock() {
+        rt.pending_prompt = Some(item.clone());
+    }
+    if open_browser {
+        let _ = open_external_url("https://gemini.google.com/app".to_string());
+    }
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn daily_save_report(
+    workspace_root: String,
+    date_label: String,
+    markdown_content: String,
+) -> Result<String, String> {
+    let trimmed = markdown_content.trim();
+    if trimmed.is_empty() {
+        return Err("日报内容不能为空".to_string());
+    }
+    let root = PathBuf::from(&workspace_root);
+    if !root.is_dir() {
+        return Err(format!("工作区目录不存在: {workspace_root}"));
+    }
+    let daily_dir = root.join("daily");
+    fs::create_dir_all(&daily_dir).map_err(|e| format!("创建 daily 目录失败: {e}"))?;
+
+    let safe_label: String = date_label
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base_name = if safe_label.is_empty() {
+        daily::today_local_str()
+    } else {
+        safe_label
+    };
+    let out_file = daily_dir.join(format!("{base_name}-日报.md"));
+    fs::write(&out_file, format!("{trimmed}\n").as_bytes())
+        .map_err(|e| format!("保存日报文件失败: {e}"))?;
+    Ok(normalize_path_str(&out_file))
+}
+
+#[tauri::command]
+pub fn daily_open_extension_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let ext_dir = state
+        .daily_bridge
+        .lock()
+        .map_err(|_| "无法访问桥接状态".to_string())?
+        .extension_dir
+        .clone()
+        .ok_or_else(|| "未找到 browser-extension 目录，请确认项目或安装包资源完整".to_string())?;
+
+    let display_path = normalize_path_str(&ext_dir);
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&display_path)
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器: {e}"))?;
+        Ok(display_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&display_path)
+            .spawn()
+            .map_err(|e| format!("无法打开 Finder: {e}"))?;
+        Ok(display_path)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&display_path)
+            .spawn()
+            .map_err(|e| format!("无法打开文件管理器: {e}"))?;
+        Ok(display_path)
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        Err("当前平台暂不支持打开目录".to_string())
+    }
 }
 
 #[cfg(test)]

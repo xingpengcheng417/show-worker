@@ -14,6 +14,8 @@ import { StatusBar } from './components/StatusBar';
 import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
 import { AboutModal } from './components/AboutModal';
+import { DailyReportModal } from './components/DailyReportModal';
+import type { IncomingDailyReport } from './core/models';
 import { isTauriRuntime } from './services/platform';
 import { shouldPromptUpdate } from './services/updater/updateService';
 
@@ -46,6 +48,9 @@ const SLASH_SNIPPETS: { label: string; desc: string; snippet: string }[] = [
 export function App() {
   const store = useEditorStore();
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
+  const [dailyModalOpen, setDailyModalOpen] = useState(false);
+  const [incomingDailyReport, setIncomingDailyReport] = useState<IncomingDailyReport | null>(null);
+  const [gptSyncVersion, setGptSyncVersion] = useState(0);
   const wysiwygRef = useRef<MilkdownEditorHandle | null>(null);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -71,6 +76,8 @@ export function App() {
     let disposed = false;
     let unlistenOpen: (() => void) | undefined;
     let unlistenDrop: (() => void) | undefined;
+    let unlistenGptSync: (() => void) | undefined;
+    let unlistenDailyReport: (() => void) | undefined;
 
     listen<string>('showworker://open-file', (event) => {
       if (event.payload) {
@@ -79,6 +86,25 @@ export function App() {
     }).then((fn) => {
       if (disposed) fn();
       else unlistenOpen = fn;
+    });
+
+    listen<{ syncedCount: number }>('showworker://daily-gpt-synced', (event) => {
+      setGptSyncVersion((v) => v + 1);
+      store.notify(`已从浏览器插件同步 ${event.payload?.syncedCount ?? 0} 条 ChatGPT 对话`);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenGptSync = fn;
+    });
+
+    listen<IncomingDailyReport>('showworker://daily-report-received', (event) => {
+      if (event.payload?.markdown) {
+        setIncomingDailyReport(event.payload);
+        setDailyModalOpen(true);
+        store.notify('已收到网页端 Gemini 回传的日报，请核对后保存');
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenDailyReport = fn;
     });
 
     getCurrentWindow()
@@ -101,6 +127,8 @@ export function App() {
       disposed = true;
       unlistenOpen?.();
       unlistenDrop?.();
+      unlistenGptSync?.();
+      unlistenDailyReport?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -186,6 +214,7 @@ export function App() {
         onToggleFocus={() => store.toggleFocusMode()}
         onToggleTypewriter={() => store.toggleTypewriterMode()}
         onChangeTheme={(theme) => store.setTheme(theme)}
+        onOpenDailyReport={() => setDailyModalOpen(true)}
         onOpenAbout={() => setAboutModalOpen(true)}
       />
 
@@ -465,6 +494,20 @@ export function App() {
         appVersion={store.appVersion}
         onClose={() => setAboutModalOpen(false)}
         onCheckUpdates={() => void store.checkForUpdates({ silent: false })}
+      />
+
+      <DailyReportModal
+        open={dailyModalOpen}
+        workspaceRoot={store.workspace?.rootUri}
+        incomingReport={incomingDailyReport}
+        gptSyncVersion={gptSyncVersion}
+        onClose={() => setDailyModalOpen(false)}
+        onClearIncomingReport={() => setIncomingDailyReport(null)}
+        onSavedReport={async (filePath) => {
+          await store.refreshTree();
+          await store.openDocument(filePath);
+        }}
+        onNotify={(msg) => store.notify(msg)}
       />
     </div>
   );

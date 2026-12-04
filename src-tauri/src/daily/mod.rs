@@ -1,0 +1,299 @@
+pub mod antigravity;
+pub mod bridge;
+pub mod codex;
+pub mod gpt;
+pub mod sanitizer;
+
+use chrono::{Local, NaiveDate};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationSource {
+    Antigravity,
+    Codex,
+    Chatgpt,
+}
+
+impl ConversationSource {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "反重力",
+            Self::Codex => "Codex",
+            Self::Chatgpt => "ChatGPT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTurn {
+    pub role: String,
+    pub text: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyConversation {
+    pub id: String,
+    pub source: ConversationSource,
+    pub title: String,
+    pub project_name: String,
+    pub started_at: String,
+    pub updated_at: String,
+    pub turn_count: usize,
+    pub char_count: usize,
+    pub preview: String,
+    pub turns: Vec<DailyTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceScanStat {
+    pub source: ConversationSource,
+    pub count: usize,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyScanResult {
+    pub start_date: String,
+    pub end_date: String,
+    pub conversations: Vec<DailyConversation>,
+    pub stats: Vec<SourceScanStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub mask_secrets: bool,
+    #[serde(default = "default_true")]
+    pub mask_internal_ips: bool,
+    #[serde(default = "default_true")]
+    pub mask_contacts: bool,
+    #[serde(default)]
+    pub custom_keywords: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RedactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mask_secrets: true,
+            mask_internal_ips: true,
+            mask_contacts: true,
+            custom_keywords: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactionBreakdown {
+    pub category: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildDailyPromptPayload {
+    pub date_label: String,
+    pub template_id: String,
+    pub max_chars: usize,
+    pub custom_instruction: Option<String>,
+    pub redaction: RedactionConfig,
+    pub conversations: Vec<DailyConversation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyPromptResult {
+    pub prompt: String,
+    pub char_count: usize,
+    pub project_count: usize,
+    pub conversation_count: usize,
+    pub total_redactions: usize,
+    pub redaction_breakdown: Vec<RedactionBreakdown>,
+    pub truncated: bool,
+}
+
+pub fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+pub fn parse_date_range(
+    start_date: &str,
+    end_date: &str,
+) -> Result<(NaiveDate, NaiveDate), String> {
+    let start = NaiveDate::parse_from_str(start_date.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("无效的开始日期格式（应为 YYYY-MM-DD）: {start_date}"))?;
+    let end = NaiveDate::parse_from_str(end_date.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("无效的结束日期格式（应为 YYYY-MM-DD）: {end_date}"))?;
+    if start > end {
+        return Ok((end, start));
+    }
+    Ok((start, end))
+}
+
+pub fn today_local_str() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = input.chars();
+    let collected: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+pub fn make_title_from_text(text: &str, fallback: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```"))
+        .unwrap_or(fallback);
+    let cleaned = line.trim_start_matches(['#', '-', '*', '>', ' ']).trim();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        truncate_chars(cleaned, 46)
+    }
+}
+
+pub fn infer_project_from_text(text: &str) -> Option<String> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static WIN_PROJ_RE: OnceLock<Regex> = OnceLock::new();
+    static UNIX_PROJ_RE: OnceLock<Regex> = OnceLock::new();
+
+    let win_re = WIN_PROJ_RE.get_or_init(|| {
+        Regex::new(r#"(?i)[A-Za-z]:\\(?:[^\\:*?"<>|\r\n]+\\)*?(?:project|projects|workspace|repos|eclipse-workspace)\\([^\\/\s`"'<>()]+)"#)
+            .expect("valid win project regex")
+    });
+    let unix_re = UNIX_PROJ_RE.get_or_init(|| {
+        Regex::new(r#"(?i)/(?:project|projects|workspace|repos|code)/([^\\/\s`"'<>()]+)"#)
+            .expect("valid unix project regex")
+    });
+
+    let skip = [
+        "src",
+        "docs",
+        "node_modules",
+        "target",
+        "dist",
+        "release",
+        "scripts",
+        "temp",
+        "tmp",
+        "base",
+    ];
+
+    for cap in win_re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().trim_matches(['.', ',', ':', ';']);
+            if !name.is_empty() && !skip.contains(&name.to_ascii_lowercase().as_str()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    for cap in unix_re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().trim_matches(['.', ',', ':', ';']);
+            if !name.is_empty() && !skip.contains(&name.to_ascii_lowercase().as_str()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn infer_project_from_cwd(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let lower = last.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "users" | "desktop" | "documents" | "home" | "workspace" | "project" | "projects"
+    ) {
+        return None;
+    }
+    Some(last.to_string())
+}
+
+pub fn scan_all_sources(
+    start_date: &str,
+    end_date: &str,
+    sources: &[ConversationSource],
+    gpt_store_path: &std::path::Path,
+) -> Result<DailyScanResult, String> {
+    let (start, end) = parse_date_range(start_date, end_date)?;
+    let include = |target: ConversationSource| sources.is_empty() || sources.contains(&target);
+
+    let mut all = Vec::new();
+    let mut stats = Vec::new();
+
+    if include(ConversationSource::Antigravity) {
+        let (items, note) = antigravity::scan_default(start, end);
+        stats.push(SourceScanStat {
+            source: ConversationSource::Antigravity,
+            count: items.len(),
+            note,
+        });
+        all.extend(items);
+    }
+
+    if include(ConversationSource::Codex) {
+        let (items, note) = codex::scan_default(start, end);
+        stats.push(SourceScanStat {
+            source: ConversationSource::Codex,
+            count: items.len(),
+            note,
+        });
+        all.extend(items);
+    }
+
+    if include(ConversationSource::Chatgpt) {
+        let (items, note) = gpt::scan_stored(gpt_store_path, start, end);
+        stats.push(SourceScanStat {
+            source: ConversationSource::Chatgpt,
+            count: items.len(),
+            note,
+        });
+        all.extend(items);
+    }
+
+    all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+    Ok(DailyScanResult {
+        start_date: start.format("%Y-%m-%d").to_string(),
+        end_date: end.format("%Y-%m-%d").to_string(),
+        conversations: all,
+        stats,
+    })
+}

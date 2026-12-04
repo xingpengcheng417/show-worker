@@ -188,3 +188,79 @@ export interface LocalMachineState {
   activeDocUri?: string;
   recentItems: RecentItem[];
 }
+
+export type ConversationSource = 'antigravity' | 'codex' | 'chatgpt';
+export type DailyTemplateId = 'project_bullets' | 'concise_standup' | 'weekly_review';
+
+export interface DailyTurn {
+  role: 'user' | 'assistant' | string;
+  text: string;
+  timestamp: string;
+}
+
+export interface DailyConversation {
+  id: string;
+  source: ConversationSource;
+  title: string;
+  projectName: string;
+  startedAt: string;
+  updatedAt: string;
+  turnCount: number;
+  charCount: number;
+  preview: string;
+  turns: DailyTurn[];
+}
+
+export interface SourceScanStat {
+  source: ConversationSource;
+  count: number;
+  note?: string | null;
+}
+
+export interface DailyScanResult {
+  startDate: string;
+  endDate: string;
+  conversations: DailyConversation[];
+  stats: SourceScanStat[];
+}
+
+export interface DailyRedactionConfig {
+  enabled: boolean;
+  maskSecrets: boolean;
+  maskInternalIps: boolean;
+  maskContacts: boolean;
+  customKeywords: string[];
+}
+
+export interface RedactionBreakdown {
+  category: string;
+  count: number;
+}
+
+export interface DailyPromptResult {
+  prompt: string;
+  charCount: number;
+  projectCount: number;
+  conversationCount: number;
+  totalRedactions: number;
+  redactionBreakdown: RedactionBreakdown[];
+  truncated: boolean;
+}
+
+export interface IncomingDailyReport {
+  id: string;
+  dateLabel: string;
+  markdown: string;
+  sourceUrl?: string | null;
+  receivedAt: string;
+}
+
+export interface DailyBridgeInfo {
+  running: boolean;
+  port: number;
+  token: string;
+  extensionDir?: string | null;
+  hasPendingPrompt: boolean;
+  lastGptSyncAt?: string | null;
+  latestReport?: IncomingDailyReport | null;
+}
