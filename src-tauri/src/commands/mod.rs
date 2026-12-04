@@ -427,6 +427,7 @@ pub fn daily_queue_gemini_prompt(
     date_label: String,
     prompt: String,
     auto_submit: bool,
+    auto_return: Option<bool>,
     open_browser: bool,
     target: Option<String>,
     state: State<'_, AppState>,
@@ -445,6 +446,7 @@ pub fn daily_queue_gemini_prompt(
         date_label,
         prompt: trimmed.to_string(),
         auto_submit,
+        auto_return: auto_return.unwrap_or(auto_submit),
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     if let Ok(mut rt) = state.daily_bridge.lock() {

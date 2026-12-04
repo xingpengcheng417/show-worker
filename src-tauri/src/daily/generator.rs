@@ -2,10 +2,10 @@ use super::user_home_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -235,7 +235,68 @@ fn build_cli_command(exe_path: &Path, args: &[&str]) -> Command {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn detect_windows_system_proxy() -> Option<String> {
+    if std::env::var_os("HTTP_PROXY").is_some() || std::env::var_os("HTTPS_PROXY").is_some() {
+        return None;
+    }
+    let mut reg_cmd = Command::new("reg");
+    reg_cmd
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyEnable",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+    let enable_out = reg_cmd.output().ok()?;
+    let enable_str = String::from_utf8_lossy(&enable_out.stdout);
+    if !enable_str.contains("0x1") {
+        return None;
+    }
+
+    let mut srv_cmd = Command::new("reg");
+    srv_cmd
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyServer",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+    let srv_out = srv_cmd.output().ok()?;
+    let srv_str = String::from_utf8_lossy(&srv_out.stdout);
+    for line in srv_str.lines() {
+        if line.contains("ProxyServer") {
+            let val = line.split_whitespace().last()?.trim();
+            if val.is_empty() {
+                return None;
+            }
+            // Handle "http=127.0.0.1:7897;https=127.0.0.1:7897" or "127.0.0.1:7897"
+            let raw_host = if val.contains('=') {
+                val.split(';')
+                    .find_map(|seg| seg.strip_prefix("https=").or_else(|| seg.strip_prefix("http=")))
+                    .unwrap_or(val)
+            } else {
+                val
+            };
+            if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
+                return Some(raw_host.to_string());
+            }
+            return Some(format!("http://{raw_host}"));
+        }
+    }
+    None
+}
+
 fn run_cli_with_stdin(mut cmd: Command, stdin_text: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    if let Some(proxy_url) = detect_windows_system_proxy() {
+        cmd.env("HTTP_PROXY", &proxy_url);
+        cmd.env("HTTPS_PROXY", &proxy_url);
+        cmd.env("ALL_PROXY", &proxy_url);
+    }
+
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -250,20 +311,53 @@ fn run_cli_with_stdin(mut cmd: Command, stdin_text: &str) -> Result<String, Stri
             .map_err(|e| format!("写入 Prompt 到本地 CLI 失败: {e}"))?;
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待本地 CLI 返回失败: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
 
-    if !output.status.success() {
-        let err_preview: String = stderr.chars().take(360).collect();
+    let deadline = Instant::now() + Duration::from_secs(75);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("本地 CLI 响应超时（已超过 75 秒），请检查网络代理、模型名称配置，或改用「网页端 Gemini 一键生成」/「本地网关 API」".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(format!("等待本地 CLI 返回失败: {e}")),
+        }
+    };
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    if !status.success() {
+        let err_preview: String = stderr.chars().take(420).collect();
         return Err(format!(
             "本地 CLI 执行失败（exit {}）：{}",
-            output.status.code().unwrap_or(-1),
+            status.code().unwrap_or(-1),
             if err_preview.is_empty() {
-                stdout.chars().take(240).collect::<String>()
+                stdout.chars().take(280).collect::<String>()
             } else {
                 err_preview
             }

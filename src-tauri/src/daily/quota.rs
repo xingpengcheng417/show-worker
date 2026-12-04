@@ -80,9 +80,13 @@ fn top_models_from_map(map: HashMap<String, (u64, usize)>) -> Vec<ModelUsageStat
 }
 
 fn collect_antigravity_quota() -> ProviderQuotaInfo {
-    let today = Local::now().date_naive();
+    let now = Local::now();
+    let today = now.date_naive();
+    let five_hours_ago = now - Duration::hours(5);
     let week_start = today - Duration::days(6);
 
+    let mut five_hour_tokens: u64 = 0;
+    let mut five_hour_calls: usize = 0;
     let mut today_tokens: u64 = 0;
     let mut week_tokens: u64 = 0;
     let mut today_calls: usize = 0;
@@ -169,6 +173,10 @@ fn collect_antigravity_quota() -> ProviderQuotaInfo {
                 let out = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                 let total = inp.saturating_add(out);
                 week_tokens = week_tokens.saturating_add(total);
+                if local_dt >= five_hours_ago {
+                    five_hour_tokens = five_hour_tokens.saturating_add(total);
+                    five_hour_calls += 1;
+                }
                 if d == today {
                     today_tokens = today_tokens.saturating_add(total);
                     today_calls += 1;
@@ -190,19 +198,31 @@ fn collect_antigravity_quota() -> ProviderQuotaInfo {
         }
     }
 
+    let five_h_fmt = if five_hour_tokens >= 1_000_000 {
+        format!("{:.2}M", five_hour_tokens as f64 / 1_000_000.0)
+    } else if five_hour_tokens >= 1_000 {
+        format!("{:.1}K", five_hour_tokens as f64 / 1_000.0)
+    } else {
+        five_hour_tokens.to_string()
+    };
+    let five_h_note = format!(
+        "近 5h 实测 {} ({}次) · 官方剩余百分比仅在 Antigravity 客户端「查看用量」内实时下发",
+        five_h_fmt, five_hour_calls
+    );
+
     ProviderQuotaInfo {
         source: ConversationSource::Antigravity,
         display_name: "Antigravity".to_string(),
         available: true,
         cli_ready: generator::detect_gemini_cli_path().is_some(),
-        plan_label: Some("本地用量统计".to_string()),
+        plan_label: Some(format!("近5h {} ({}次)", five_h_fmt, five_hour_calls)),
         windows: Vec::new(),
         today_tokens,
         week_tokens,
         today_calls,
         top_models: top_models_from_map(model_map),
         updated_at: latest_ts,
-        note: Some("基于本地日志统计（含缓存读取）；官方剩余百分比可在客户端内查看".to_string()),
+        note: Some(five_h_note),
     }
 }
 

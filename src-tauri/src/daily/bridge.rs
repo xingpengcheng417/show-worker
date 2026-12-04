@@ -22,6 +22,8 @@ pub struct PendingGeminiPrompt {
     pub date_label: String,
     pub prompt: String,
     pub auto_submit: bool,
+    #[serde(default)]
+    pub auto_return: bool,
     pub created_at: String,
 }
 
@@ -32,6 +34,8 @@ pub struct IncomingDailyReport {
     pub date_label: String,
     pub markdown: String,
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub auto_save: bool,
     pub received_at: String,
 }
 
@@ -305,6 +309,8 @@ struct ReportPushPayload {
     markdown: String,
     date_label: Option<String>,
     source_url: Option<String>,
+    #[serde(default)]
+    auto_save: bool,
 }
 
 fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle: AppHandle) {
@@ -459,6 +465,7 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
                         date_label,
                         markdown: trimmed.to_string(),
                         source_url: payload.source_url,
+                        auto_save: payload.auto_save,
                         received_at: now_str,
                     };
                     if let Ok(mut rt) = state.lock() {

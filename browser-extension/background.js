@@ -75,6 +75,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             markdown: message.markdown || '',
             dateLabel: message.dateLabel || '',
             sourceUrl: message.sourceUrl || '',
+            autoSave: Boolean(message.autoSave),
           });
           sendResponse(res);
           return;

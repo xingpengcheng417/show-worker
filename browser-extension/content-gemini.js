@@ -4,6 +4,7 @@
 
   let lastConsumedPromptId = '';
   let lastKnownDateLabel = '';
+  let activeAutoReturnTimer = null;
   let collapsed = false;
 
   const host = document.createElement('div');
@@ -279,7 +280,7 @@
     }
   }
 
-  function extractLatestGeminiMarkdown() {
+  function getGeminiResponseNodes() {
     const selectors = [
       'model-response message-content .markdown',
       'model-response .markdown',
@@ -292,17 +293,119 @@
         (el) => (el.textContent || '').trim().length > 10,
       );
       if (nodes.length > 0) {
-        const latest = nodes[nodes.length - 1];
-        const md = htmlNodeToMarkdown(latest)
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
-        if (md.length > 10) {
-          return md;
-        }
-        return (latest.innerText || '').trim();
+        return nodes;
       }
     }
-    return '';
+    return [];
+  }
+
+  function extractLatestGeminiMarkdown() {
+    const nodes = getGeminiResponseNodes();
+    if (nodes.length === 0) return '';
+    const latest = nodes[nodes.length - 1];
+    const md = htmlNodeToMarkdown(latest)
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    if (md.length > 10) {
+      return md;
+    }
+    return (latest.innerText || '').trim();
+  }
+
+  function isGeminiGenerating() {
+    const stopSelectors = [
+      'button[aria-label*="停止"]',
+      'button[aria-label*="Stop"]',
+      'button.stop-button',
+      'mat-icon[fonticon="stop"]',
+      '.stop-icon',
+    ];
+    for (const sel of stopSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function stopAutoReturnWatcher() {
+    if (activeAutoReturnTimer) {
+      clearInterval(activeAutoReturnTimer);
+      activeAutoReturnTimer = null;
+    }
+  }
+
+  function startAutoReturnWatcher(dateLabel, baselineCount, baselineText) {
+    stopAutoReturnWatcher();
+    const startedAt = Date.now();
+    let lastObservedText = '';
+    let stableTicks = 0;
+
+    setStatus('⏳ 已自动发送，正在等待 Gemini 生成完毕后自动回传 ShowWorker...');
+
+    activeAutoReturnTimer = setInterval(async () => {
+      if (Date.now() - startedAt > 150000) {
+        stopAutoReturnWatcher();
+        setStatus('等待超时，若已生成完成请手动点击下方「回传最新日报到 ShowWorker」。');
+        return;
+      }
+
+      const nodes = getGeminiResponseNodes();
+      const latest = extractLatestGeminiMarkdown();
+      const hasNewReply =
+        (nodes.length > baselineCount || (latest && latest !== baselineText)) &&
+        latest.length >= 25;
+
+      if (!hasNewReply) {
+        return;
+      }
+
+      if (isGeminiGenerating()) {
+        lastObservedText = latest;
+        stableTicks = 0;
+        setStatus(`✍️ Gemini 正在生成日报（已输出 ${latest.length} 字）...`);
+        return;
+      }
+
+      if (latest === lastObservedText) {
+        stableTicks += 1;
+      } else {
+        lastObservedText = latest;
+        stableTicks = 0;
+      }
+
+      if (stableTicks >= 3) {
+        stopAutoReturnWatcher();
+        setStatus('🚀 生成完毕，正在自动回传日报到 ShowWorker...');
+        const pushRes = await chrome.runtime.sendMessage({
+          type: 'BRIDGE_PUSH_REPORT',
+          markdown: latest,
+          dateLabel: dateLabel || lastKnownDateLabel,
+          sourceUrl: window.location.href,
+          autoSave: true,
+        });
+        if (pushRes?.ok) {
+          setStatus(`✅ 日报（约 ${latest.length} 字）已自动回传并保存至 ShowWorker！`);
+        } else {
+          setStatus(`自动回传失败：${pushRes?.error || '请检查 ShowWorker 连接'}`);
+        }
+      }
+    }, 900);
+  }
+
+  function clickSendWithRetry(attempt, onSent) {
+    const sendBtn = findGeminiSendButton();
+    if (sendBtn) {
+      sendBtn.click();
+      onSent(true);
+      return;
+    }
+    if (attempt < 5) {
+      setTimeout(() => clickSendWithRetry(attempt + 1, onSent), 450);
+    } else {
+      onSent(false);
+    }
   }
 
   async function pollPendingPrompt(manual = false) {
@@ -318,7 +421,7 @@
     const pending = res.data?.pendingPrompt;
     if (!pending || !pending.prompt) {
       if (manual) {
-        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「发到网页端 Gemini」。');
+        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「网页端 Gemini 一键生成」。');
       }
       return;
     }
@@ -330,6 +433,9 @@
     if (!manual && pending.promptId === lastConsumedPromptId) {
       return;
     }
+
+    const baselineCount = getGeminiResponseNodes().length;
+    const baselineText = extractLatestGeminiMarkdown();
 
     const ok = fillPromptIntoEditor(pending.prompt);
     if (!ok) {
@@ -346,13 +452,17 @@
 
     if (pending.autoSubmit) {
       setTimeout(() => {
-        const sendBtn = findGeminiSendButton();
-        if (sendBtn) {
-          sendBtn.click();
-          setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，生成完毕后点击下方按钮回传。`);
-        } else {
-          setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请点击发送，完成后点下方按钮回传。`);
-        }
+        clickSendWithRetry(0, (clicked) => {
+          if (clicked) {
+            if (pending.autoReturn) {
+              startAutoReturnWatcher(pending.dateLabel || '', baselineCount, baselineText);
+            } else {
+              setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
+            }
+          } else {
+            setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请手动点发送，完成后点下方按钮回传。`);
+          }
+        });
       }, 450);
     } else {
       setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);

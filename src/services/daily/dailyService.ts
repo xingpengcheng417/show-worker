@@ -201,6 +201,7 @@ export async function queueWebPrompt(params: {
   dateLabel: string;
   prompt: string;
   autoSubmit: boolean;
+  autoReturn?: boolean;
   openBrowser: boolean;
 }): Promise<void> {
   if (!isTauriRuntime) return;
@@ -209,6 +210,7 @@ export async function queueWebPrompt(params: {
     dateLabel: params.dateLabel,
     prompt: params.prompt,
     autoSubmit: params.autoSubmit,
+    autoReturn: params.autoReturn ?? params.autoSubmit,
     openBrowser: params.openBrowser,
   });
 }

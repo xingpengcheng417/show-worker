@@ -304,6 +304,7 @@ export interface IncomingDailyReport {
   dateLabel: string;
   markdown: string;
   sourceUrl?: string | null;
+  autoSave?: boolean;
   receivedAt: string;
 }
 

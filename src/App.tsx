@@ -100,7 +100,14 @@ export function App() {
       if (event.payload?.markdown) {
         setIncomingDailyReport(event.payload);
         setDailyModalOpen(true);
-        store.notify('已收到网页端 Gemini 回传的日报，请核对后保存');
+        const srcUrl = (event.payload.sourceUrl ?? '').toLowerCase();
+        const srcName =
+          srcUrl.includes('chatgpt.com') || srcUrl.includes('openai.com') ? 'ChatGPT' : 'Gemini';
+        store.notify(
+          event.payload.autoSave
+            ? `已收到网页端 ${srcName} 日报，正在自动保存并打开...`
+            : `已收到网页端 ${srcName} 回传的日报，请核对后保存`,
+        );
       }
     }).then((fn) => {
       if (disposed) fn();

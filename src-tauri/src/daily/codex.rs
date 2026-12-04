@@ -41,10 +41,20 @@ fn is_codex_injected_prompt(text: &str) -> bool {
         || t.starts_with("<environment_context>")
         || t.starts_with("<permissions")
         || t.starts_with("<INSTRUCTIONS>")
+        || t.starts_with("<user_instructions>")
         || t.starts_with("<turn_aborted>")
         || t.starts_with("<collaboration_mode>")
+        || t.starts_with("<SYSTEM_MESSAGE>")
         || t.starts_with(">>> RETAINED USER INSTRUCTIONS")
         || t.starts_with("The following is the Codex agent history")
+        || t.starts_with("Host Notice:")
+}
+
+fn is_codex_internal_approval_json(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with('{')
+        && t.contains("\"risk_level\"")
+        && (t.contains("\"outcome\"") || t.contains("\"user_authorization\"") || t.contains("\"rationale\""))
 }
 
 fn extract_message_content_text(payload: &Value, skip_injected: bool) -> String {
@@ -53,7 +63,7 @@ fn extract_message_content_text(payload: &Value, skip_injected: bool) -> String 
         for item in arr {
             if let Some(t) = item.get("text").and_then(Value::as_str) {
                 let trimmed = t.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || is_codex_internal_approval_json(trimmed) {
                     continue;
                 }
                 if skip_injected && is_codex_injected_prompt(trimmed) {
@@ -64,7 +74,10 @@ fn extract_message_content_text(payload: &Value, skip_injected: bool) -> String 
         }
     } else if let Some(s) = payload.get("text").and_then(Value::as_str) {
         let trimmed = s.trim();
-        if !trimmed.is_empty() && (!skip_injected || !is_codex_injected_prompt(trimmed)) {
+        if !trimmed.is_empty()
+            && !is_codex_internal_approval_json(trimmed)
+            && (!skip_injected || !is_codex_injected_prompt(trimmed))
+        {
             parts.push(trimmed.to_string());
         }
     }
@@ -206,7 +219,7 @@ pub fn parse_session_file(
                 "task_complete" => {
                     if let Some(msg) = payload.get("last_agent_message").and_then(Value::as_str) {
                         let trimmed = msg.trim();
-                        if !trimmed.is_empty() {
+                        if !trimmed.is_empty() && !is_codex_internal_approval_json(trimmed) {
                             task_complete_messages.push((ts_str, trimmed.to_string()));
                         }
                     }
@@ -214,7 +227,7 @@ pub fn parse_session_file(
                 "agent_message" => {
                     if let Some(msg) = payload.get("message").and_then(Value::as_str) {
                         let trimmed = msg.trim();
-                        if !trimmed.is_empty() {
+                        if !trimmed.is_empty() && !is_codex_internal_approval_json(trimmed) {
                             assistant_fallback.push(DailyTurn {
                                 role: "assistant".to_string(),
                                 text: trimmed.to_string(),
@@ -392,7 +405,9 @@ mod tests {
         let sample = concat!(
             r##"{"timestamp":"2026-12-04T03:10:00Z","type":"session_meta","payload":{"id":"sess-abc","cwd":"D:\\project\\eco-hes"}}"##,
             "\n",
-            r##"{"timestamp":"2026-12-04T03:10:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nignored"},{"type":"input_text","text":"优化导出报表接口慢查询"}]}}"##,
+            r##"{"timestamp":"2026-12-04T03:10:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nignored"},{"type":"input_text","text":"Host Notice: some original assistant context omitted"},{"type":"input_text","text":"优化导出报表接口慢查询"}]}}"##,
+            "\n",
+            r##"{"timestamp":"2026-12-04T03:11:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"{\"risk_level\":\"low\",\"user_authorization\":\"high\",\"outcome\":\"allow\",\"rationale\":\"safe\"}"}]}}"##,
             "\n",
             r##"{"timestamp":"2026-12-04T03:12:00Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"已为报表表增加复合索引并将耗时从 4.2s 降至 180ms。"}}"##,
             "\n"

@@ -49,10 +49,12 @@ import {
 
 const REDACTION_PREFS_KEY = 'showworker:daily-redaction:v1';
 const PROJECT_OVERRIDES_KEY = 'showworker:daily-project-overrides:v1';
-const GENERATOR_PREFS_KEY = 'showworker:daily-generator-prefs:v1';
+const GENERATOR_PREFS_KEY = 'showworker:daily-generator-prefs:v2';
+
+type UnifiedGeneratorMode = 'web_gemini' | 'web_chatgpt' | DirectGeneratorProviderId;
 
 interface GeneratorPrefs {
-  provider: DirectGeneratorProviderId;
+  mode: UnifiedGeneratorMode;
   autoSaveAfterGenerate: boolean;
   openaiBaseUrl: string;
   openaiApiKey: string;
@@ -63,8 +65,8 @@ interface GeneratorPrefs {
 }
 
 const DEFAULT_GENERATOR_PREFS: GeneratorPrefs = {
-  provider: 'codex_cli',
-  autoSaveAfterGenerate: false,
+  mode: 'web_gemini',
+  autoSaveAfterGenerate: true,
   openaiBaseUrl: 'http://127.0.0.1:8788/v1',
   openaiApiKey: '',
   openaiModel: 'deepseek-v4.1-flash',
@@ -142,6 +144,7 @@ function QuotaProviderCard({ info }: { info: ProviderQuotaInfo }) {
     <div
       className="rounded-xl border px-3 py-2 flex flex-col justify-between gap-1.5"
       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+      title={info.note || ''}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -281,7 +284,9 @@ export function DailyReportModal({
   const [reportDraft, setReportDraft] = useState('');
   const [savingReport, setSavingReport] = useState(false);
   const [generatingDirect, setGeneratingDirect] = useState(false);
+  const [waitingWebTarget, setWaitingWebTarget] = useState<'gemini' | 'chatgpt' | null>(null);
   const [lastGenerateMeta, setLastGenerateMeta] = useState<string | null>(null);
+  const [lastHandledReportId, setLastHandledReportId] = useState<string | null>(null);
 
   const [providers, setProviders] = useState<DetectedGeneratorProvider[]>([]);
   const [genPrefs, setGenPrefs] = useState<GeneratorPrefs>(loadGeneratorPrefs);
@@ -340,19 +345,6 @@ export function DailyReportModal({
       ]);
       setBridgeInfo(info);
       setProviders(detected);
-      // 若当前默认选中的本地 CLI 不可用，自动切换到第一个可用的本地 CLI
-      setGenPrefs((prev) => {
-        const cur = detected.find((p) => p.id === prev.provider);
-        if (cur && !cur.available) {
-          const fallback = detected.find((p) => p.available);
-          if (fallback) {
-            const next = { ...prev, provider: fallback.id as DirectGeneratorProviderId };
-            localStorage.setItem(GENERATOR_PREFS_KEY, JSON.stringify(next));
-            return next;
-          }
-        }
-        return prev;
-      });
     } catch {
       // ignore in web preview
     }
@@ -398,11 +390,39 @@ export function DailyReportModal({
   }, [open, runScan, refreshBridgeAndProviders, refreshQuotas, gptSyncVersion]);
 
   useEffect(() => {
-    if (!incomingReport) return;
+    if (!incomingReport || incomingReport.id === lastHandledReportId) return;
+    setLastHandledReportId(incomingReport.id);
+    setWaitingWebTarget(null);
     setReportDraft(incomingReport.markdown);
-    setLastGenerateMeta(`浏览器插件回传（${incomingReport.receivedAt}）`);
+    setLastGenerateMeta(`网页端自动回传（${incomingReport.receivedAt}）`);
     setRightTab('report');
-  }, [incomingReport]);
+
+    if ((incomingReport.autoSave || genPrefs.autoSaveAfterGenerate) && workspaceRoot) {
+      const targetLabel = incomingReport.dateLabel || dateLabel;
+      setSavingReport(true);
+      void saveDailyReport(workspaceRoot, targetLabel, incomingReport.markdown)
+        .then(async (savedPath) => {
+          onClearIncomingReport();
+          await onSavedReport(savedPath);
+          onNotify(`已自动接收并打开今日日报：daily/${targetLabel}-日报.md`);
+          onClose();
+        })
+        .catch((err) => {
+          onNotify(`自动保存失败：${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => setSavingReport(false));
+    }
+  }, [
+    incomingReport,
+    lastHandledReportId,
+    genPrefs.autoSaveAfterGenerate,
+    workspaceRoot,
+    dateLabel,
+    onClearIncomingReport,
+    onSavedReport,
+    onNotify,
+    onClose,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -503,30 +523,38 @@ export function DailyReportModal({
     }
   };
 
-  const handleDirectGenerate = async () => {
+  const handleOneClickGenerate = async () => {
     if (!promptText.trim() || selectedConversations.length === 0) {
       onNotify('请先在左侧勾选至少一条工作对话记录');
       return;
     }
+
+    if (genPrefs.mode === 'web_gemini' || genPrefs.mode === 'web_chatgpt') {
+      const target = genPrefs.mode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
+      await handleSendToWeb(target, true);
+      return;
+    }
+
+    const provider = genPrefs.mode;
     setGeneratingDirect(true);
     try {
       const model =
-        genPrefs.provider === 'openai_api'
+        provider === 'openai_api'
           ? genPrefs.openaiModel
-          : genPrefs.provider === 'gemini_api'
+          : provider === 'gemini_api'
             ? genPrefs.geminiModel
             : genPrefs.cliModel;
       const apiKey =
-        genPrefs.provider === 'openai_api'
+        provider === 'openai_api'
           ? genPrefs.openaiApiKey
-          : genPrefs.provider === 'gemini_api'
+          : provider === 'gemini_api'
             ? genPrefs.geminiApiKey
             : undefined;
       const apiBaseUrl =
-        genPrefs.provider === 'openai_api' ? genPrefs.openaiBaseUrl : undefined;
+        provider === 'openai_api' ? genPrefs.openaiBaseUrl : undefined;
 
       const res = await generateDailyReportDirect({
-        provider: genPrefs.provider,
+        provider,
         prompt: promptText,
         model,
         apiBaseUrl,
@@ -557,7 +585,7 @@ export function DailyReportModal({
     }
   };
 
-  const handleSendToWeb = async (target: 'gemini' | 'chatgpt') => {
+  const handleSendToWeb = async (target: 'gemini' | 'chatgpt', autoReturn = true) => {
     if (!promptText.trim() || selectedConversations.length === 0) {
       onNotify('请先在左侧勾选至少一条工作对话记录');
       return;
@@ -573,12 +601,21 @@ export function DailyReportModal({
         target,
         dateLabel,
         prompt: promptText,
-        autoSubmit: autoSubmitWeb,
+        autoSubmit: autoSubmitWeb || autoReturn,
+        autoReturn,
         openBrowser: true,
       });
+      if (autoReturn) {
+        setWaitingWebTarget(target);
+      }
       await refreshBridgeAndProviders();
-      onNotify(`已推送到网页端 ${label} 并复制到剪贴板（装了伴侣插件将自动填入）`);
+      onNotify(
+        autoReturn
+          ? `已打开网页端 ${label}：伴侣插件将自动填框、发送并在生成完毕后自动回传保存！`
+          : `已推送到网页端 ${label} 并复制到剪贴板`,
+      );
     } catch (err) {
+      setWaitingWebTarget(null);
       onNotify(`发送到网页端 ${label} 失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -645,7 +682,10 @@ export function DailyReportModal({
   const statCount = (source: ConversationSource) =>
     scanStats.find((s) => s.source === source)?.count ?? 0;
 
-  const selectedProviderMeta = providers.find((p) => p.id === genPrefs.provider);
+  const selectedProviderMeta =
+    genPrefs.mode === 'web_gemini' || genPrefs.mode === 'web_chatgpt'
+      ? undefined
+      : providers.find((p) => p.id === genPrefs.mode);
 
   return (
     <div
@@ -1294,41 +1334,39 @@ export function DailyReportModal({
                   className="px-4 py-2.5 border-t space-y-2 shrink-0"
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
                 >
-                  {/* 本地一键直连引擎栏 */}
+                  {/* 统一一键生成引擎栏 */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <select
-                        value={genPrefs.provider}
-                        onChange={(e) =>
-                          updateGenPrefs({ provider: e.target.value as DirectGeneratorProviderId })
-                        }
-                        aria-label="选择一键直连生成引擎"
+                        value={genPrefs.mode}
+                        onChange={(e) => {
+                          setWaitingWebTarget(null);
+                          updateGenPrefs({ mode: e.target.value as UnifiedGeneratorMode });
+                        }}
+                        aria-label="选择一键生成引擎"
                         className="px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border-subtle)',
                         }}
                       >
-                        {(providers.length > 0
-                          ? providers
-                          : [
-                              { id: 'codex_cli', label: '本地 Codex (GPT)', available: true, detail: '' },
-                              { id: 'claude_cli', label: '本地 Claude Code', available: true, detail: '' },
-                              { id: 'gemini_cli', label: '本地 Gemini CLI', available: false, detail: '' },
-                              { id: 'openai_api', label: '本地网关 / OpenAI API', available: true, detail: '' },
-                              { id: 'gemini_api', label: 'Gemini 官方 API', available: true, detail: '' },
-                            ]
-                        ).map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.label}
-                            {!p.available ? '（未安装）' : ''}
-                          </option>
-                        ))}
+                        <option value="web_gemini">网页端 Gemini 一键托管（不耗编程额度·推荐）</option>
+                        <option value="web_chatgpt">网页端 ChatGPT 一键托管（不耗编程额度）</option>
+                        <option value="openai_api">本地网关 / OpenAI API（零弹窗 3 秒直出）</option>
+                        <option value="gemini_api">Gemini 官方 API（零弹窗 3 秒直出）</option>
+                        {providers
+                          .filter((p) => p.id.endsWith('_cli'))
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.label}
+                              {!p.available ? '（未安装）' : ''}
+                            </option>
+                          ))}
                       </select>
 
-                      {(genPrefs.provider === 'codex_cli' ||
-                        genPrefs.provider === 'claude_cli' ||
-                        genPrefs.provider === 'gemini_cli') && (
+                      {(genPrefs.mode === 'codex_cli' ||
+                        genPrefs.mode === 'claude_cli' ||
+                        genPrefs.mode === 'gemini_cli') && (
                         <input
                           type="text"
                           value={genPrefs.cliModel}
@@ -1346,7 +1384,7 @@ export function DailyReportModal({
                       <label
                         className="flex items-center gap-1 cursor-pointer text-[11px]"
                         style={{ color: 'var(--text-muted)' }}
-                        title="勾选后，一键生成完毕会直接保存为今日日报并在编辑器中打开"
+                        title="勾选后，生成或网页端自动回传完毕会直接保存并打开今日日报"
                       >
                         <input
                           type="checkbox"
@@ -1356,41 +1394,60 @@ export function DailyReportModal({
                           }
                           className="accent-blue-600 cursor-pointer"
                         />
-                        <span>生成后直接保存打开</span>
+                        <span>完成后直接保存打开</span>
                       </label>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleDirectGenerate()}
-                      disabled={
-                        generatingDirect ||
-                        selectedConversations.length === 0 ||
-                        !promptText.trim() ||
-                        (selectedProviderMeta && !selectedProviderMeta.available)
-                      }
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
-                      style={{
-                        backgroundColor: 'var(--accent-primary)',
-                        color: 'var(--accent-fg)',
-                      }}
-                    >
-                      {generatingDirect ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>正在静默生成日报...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Zap className="w-3.5 h-3.5" />
-                          <span>一键生成并自动回填</span>
-                        </>
+                    <div className="flex items-center gap-1.5">
+                      {waitingWebTarget && (
+                        <button
+                          type="button"
+                          onClick={() => setWaitingWebTarget(null)}
+                          className="px-2.5 py-1.5 rounded-lg border cursor-pointer text-[11px]"
+                          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                        >
+                          取消等待
+                        </button>
                       )}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOneClickGenerate()}
+                        disabled={
+                          generatingDirect ||
+                          selectedConversations.length === 0 ||
+                          !promptText.trim() ||
+                          (selectedProviderMeta && !selectedProviderMeta.available)
+                        }
+                        className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
+                        style={{
+                          backgroundColor: 'var(--accent-primary)',
+                          color: 'var(--accent-fg)',
+                        }}
+                      >
+                        {generatingDirect ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>正在生成日报...</span>
+                          </>
+                        ) : waitingWebTarget ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>
+                              等待网页端 {waitingWebTarget === 'chatgpt' ? 'ChatGPT' : 'Gemini'} 自动回传...
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>一键生成并自动回填</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {/* 当选中 API / 本地网关时展开紧凑参数栏 */}
-                  {genPrefs.provider === 'openai_api' && (
+                  {genPrefs.mode === 'openai_api' && (
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-0.5">
                       <input
                         type="text"
@@ -1419,13 +1476,13 @@ export function DailyReportModal({
                     </div>
                   )}
 
-                  {genPrefs.provider === 'gemini_api' && (
+                  {genPrefs.mode === 'gemini_api' && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
                       <input
                         type="password"
                         value={genPrefs.geminiApiKey}
                         onChange={(e) => updateGenPrefs({ geminiApiKey: e.target.value })}
-                        placeholder="填入 Google AI Studio Gemini API Key"
+                        placeholder="填入 Google AI Studio 免费 Gemini API Key"
                         className="px-2 py-1 rounded border text-[11px]"
                         style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
                       />
@@ -1444,7 +1501,7 @@ export function DailyReportModal({
                     <div className="text-[11px] text-amber-600">{selectedProviderMeta.detail}</div>
                   )}
 
-                  {/* 网页端备用通道：一键发到网页端 Gemini / GPT */}
+                  {/* 快捷辅助按钮栏 */}
                   <div
                     className="pt-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-[11px]"
                     style={{ borderColor: 'var(--border-subtle)' }}
@@ -1456,7 +1513,7 @@ export function DailyReportModal({
                         onChange={(e) => setAutoSubmitWeb(e.target.checked)}
                         className="accent-blue-600 cursor-pointer"
                       />
-                      <span>网页端伴侣插件填入后自动发送</span>
+                      <span>网页端伴侣插件自动发送并自动监听回传</span>
                     </label>
 
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1468,27 +1525,27 @@ export function DailyReportModal({
                         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
                       >
                         <ClipboardCopy className="w-3 h-3" />
-                        <span>复制</span>
+                        <span>仅复制</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleSendToWeb('chatgpt')}
+                        onClick={() => void handleSendToWeb('chatgpt', autoSubmitWeb)}
                         disabled={selectedConversations.length === 0 || !promptText.trim()}
                         className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
                         style={{ borderColor: '#10a37f', color: '#0f9d76', backgroundColor: 'rgba(16, 163, 127, 0.08)' }}
                       >
                         <ExternalLink className="w-3 h-3" />
-                        <span>发到网页端 GPT</span>
+                        <span>网页端 GPT</span>
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleSendToWeb('gemini')}
+                        onClick={() => void handleSendToWeb('gemini', autoSubmitWeb)}
                         disabled={selectedConversations.length === 0 || !promptText.trim()}
                         className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
                         style={{ borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)', backgroundColor: 'var(--accent-soft)' }}
                       >
                         <ExternalLink className="w-3 h-3" />
-                        <span>发到网页端 Gemini</span>
+                        <span>网页端 Gemini</span>
                       </button>
                     </div>
                   </div>
@@ -1538,7 +1595,7 @@ export function DailyReportModal({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => void handleDirectGenerate()}
+                      onClick={() => void handleOneClickGenerate()}
                       disabled={generatingDirect || selectedConversations.length === 0}
                       className="flex items-center gap-1 px-3 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
                       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
