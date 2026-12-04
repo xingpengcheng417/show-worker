@@ -162,31 +162,45 @@ function QuotaProviderCard({ info }: { info: ProviderQuotaInfo }) {
         </div>
         <span
           className="text-[10px] flex items-center gap-1 shrink-0"
-          style={{ color: info.cliReady ? '#10b981' : 'var(--text-muted)' }}
+          style={{
+            color: info.cliReady || info.windows.length > 0 ? '#10b981' : 'var(--text-muted)',
+          }}
           title={info.note || ''}
         >
           <span
             className="w-1.5 h-1.5 rounded-full inline-block"
-            style={{ backgroundColor: info.cliReady ? '#10b981' : '#94a3b8' }}
+            style={{
+              backgroundColor:
+                info.cliReady || info.windows.length > 0 ? '#10b981' : '#94a3b8',
+            }}
           />
-          {info.cliReady ? 'CLI 直连可用' : '本地日志'}
+          {info.cliReady
+            ? 'CLI 直连可用'
+            : info.windows.length > 0
+              ? '已同步配额缓存'
+              : '本地日志'}
         </span>
       </div>
 
       {info.windows.length > 0 ? (
-        <div className="space-y-1.5">
+        <div
+          className={
+            info.windows.length > 2 ? 'grid grid-cols-2 gap-x-2.5 gap-y-1.5' : 'space-y-1.5'
+          }
+        >
           {info.windows.map((w) => {
+            const rem = Math.min(100, Math.max(0, w.remainingPercent));
             const barColor =
-              w.usedPercent >= 85 ? '#ef4444' : w.usedPercent >= 60 ? '#f59e0b' : '#10b981';
+              rem <= 15 ? '#ef4444' : rem <= 40 ? '#f59e0b' : '#10b981';
             return (
-              <div key={w.label} className="space-y-0.5">
-                <div className="flex items-center justify-between text-[10px]">
-                  <span style={{ color: 'var(--text-muted)' }}>
+              <div key={w.label} className="space-y-0.5 min-w-0">
+                <div className="flex items-center justify-between gap-1 text-[10px]">
+                  <span className="truncate" style={{ color: 'var(--text-muted)' }}>
                     {w.label}
                     {w.resetsAt ? ` · ${w.resetsAt}` : ''}
                   </span>
-                  <span className="font-editor-mono font-semibold">
-                    剩 {Math.round(w.remainingPercent)}%
+                  <span className="font-editor-mono font-semibold shrink-0">
+                    剩 {Math.round(rem)}%
                   </span>
                 </div>
                 <div
@@ -195,7 +209,7 @@ function QuotaProviderCard({ info }: { info: ProviderQuotaInfo }) {
                 >
                   <div
                     className="h-full rounded-full"
-                    style={{ width: `${Math.min(100, Math.max(2, w.usedPercent))}%`, backgroundColor: barColor }}
+                    style={{ width: `${Math.max(2, rem)}%`, backgroundColor: barColor }}
                   />
                 </div>
               </div>
@@ -226,8 +240,25 @@ function QuotaProviderCard({ info }: { info: ProviderQuotaInfo }) {
         </div>
       )}
 
-      {info.topModels.length > 0 ? (
-        <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }} title={info.topModels.map((m) => `${m.model}: ${formatTokenCount(m.totalTokens)}`).join(' / ')}>
+      {info.windows.length > 0 ? (
+        <div
+          className="text-[10px] truncate"
+          style={{ color: 'var(--text-muted)' }}
+          title={
+            info.topModels.length > 0
+              ? `常用模型：${info.topModels.map((m) => `${m.model}: ${formatTokenCount(m.totalTokens)}`).join(' / ')}`
+              : info.note || ''
+          }
+        >
+          今日 {formatTokenCount(info.todayTokens)} · 7日 {formatTokenCount(info.weekTokens)}
+          {info.topModels.length > 0 ? ` · ${info.topModels[0].model}` : ''}
+        </div>
+      ) : info.topModels.length > 0 ? (
+        <div
+          className="text-[10px] truncate"
+          style={{ color: 'var(--text-muted)' }}
+          title={info.topModels.map((m) => `${m.model}: ${formatTokenCount(m.totalTokens)}`).join(' / ')}
+        >
           常用：{info.topModels[0].model}
         </div>
       ) : (
