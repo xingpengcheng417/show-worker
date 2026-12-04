@@ -196,6 +196,12 @@ export async function getDailyBridgeInfo(): Promise<DailyBridgeInfo | null> {
   return invoke<DailyBridgeInfo>('daily_get_bridge_info');
 }
 
+export interface QueuedWebPromptResult {
+  promptId: string;
+  target: string;
+  reusedExistingTab?: boolean;
+}
+
 export async function queueWebPrompt(params: {
   target: 'gemini' | 'chatgpt';
   dateLabel: string;
@@ -203,9 +209,9 @@ export async function queueWebPrompt(params: {
   autoSubmit: boolean;
   autoReturn?: boolean;
   openBrowser: boolean;
-}): Promise<void> {
-  if (!isTauriRuntime) return;
-  await invoke('daily_queue_gemini_prompt', {
+}): Promise<QueuedWebPromptResult | null> {
+  if (!isTauriRuntime) return null;
+  return invoke<QueuedWebPromptResult>('daily_queue_gemini_prompt', {
     target: params.target,
     dateLabel: params.dateLabel,
     prompt: params.prompt,
@@ -213,6 +219,12 @@ export async function queueWebPrompt(params: {
     autoReturn: params.autoReturn ?? params.autoSubmit,
     openBrowser: params.openBrowser,
   });
+}
+
+export async function openWebTargetFallback(target: 'gemini' | 'chatgpt'): Promise<void> {
+  if (!isTauriRuntime) return;
+  const url = target === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app';
+  await invoke('open_external_url', { url });
 }
 
 export async function saveDailyReport(

@@ -41,6 +41,7 @@ import {
   getPresetDateRange,
   groupConversationsByProject,
   openExtensionFolder,
+  openWebTargetFallback,
   queueWebPrompt,
   saveDailyReport,
   scanDailyConversations,
@@ -628,7 +629,7 @@ export function DailyReportModal({
       } catch {
         // 忽略剪贴板权限异常
       }
-      await queueWebPrompt({
+      const queued = await queueWebPrompt({
         target,
         dateLabel,
         prompt: promptText,
@@ -640,11 +641,29 @@ export function DailyReportModal({
         setWaitingWebTarget(target);
       }
       await refreshBridgeAndProviders();
-      onNotify(
-        autoReturn
-          ? `已打开网页端 ${label}：伴侣插件将自动填框、发送并在生成完毕后自动回传保存！`
-          : `已推送到网页端 ${label} 并复制到剪贴板`,
-      );
+
+      if (queued?.reusedExistingTab) {
+        onNotify(
+          autoReturn
+            ? `⚡ 已静默复用已打开的网页端 ${label} 标签页（未新开窗口），正在自动生成并等待回传...`
+            : `⚡ 已静默投递到已打开的网页端 ${label} 标签页（未新开窗口）`,
+        );
+        // 4.5s 安全兜底：万一已有标签页刚被关闭未能接管，自动打开一次兜底
+        setTimeout(() => {
+          void getDailyBridgeInfo().then((info) => {
+            if (info?.hasPendingPrompt) {
+              void openWebTargetFallback(target);
+              onNotify(`未等到旧标签页响应，已自动打开网页端 ${label} 兜底接管`);
+            }
+          });
+        }, 4500);
+      } else {
+        onNotify(
+          autoReturn
+            ? `已打开网页端 ${label}（后续点击将自动复用该标签页）：伴侣插件将自动填框、发送并回传保存！`
+            : `已打开网页端 ${label} 并复制 Prompt（后续点击将自动复用该标签页）`,
+        );
+      }
     } catch (err) {
       setWaitingWebTarget(null);
       onNotify(`发送到网页端 ${label} 失败：${err instanceof Error ? err.message : String(err)}`);

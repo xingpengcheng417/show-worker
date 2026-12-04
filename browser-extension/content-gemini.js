@@ -159,10 +159,15 @@
   function findGeminiSendButton() {
     const selectors = [
       'button.send-button',
+      'button[data-test-id*="send"]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="提交"]',
       'button[aria-label*="Send"]',
+      'button[aria-label*="Submit"]',
       'button[mattooltip*="发送"]',
+      'button[mattooltip*="提交"]',
       'button[mattooltip*="Send"]',
+      'button[mattooltip*="Submit"]',
     ];
     for (const sel of selectors) {
       const btn = document.querySelector(sel);
@@ -170,7 +175,103 @@
         return btn;
       }
     }
+
+    // 兼容新版 Gemini 界面（圆形蓝底 ↑ 提交按钮）
+    const iconBtns = Array.from(document.querySelectorAll('button')).filter((btn) => {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+      if (btn.offsetParent === null) return false;
+      const icon = btn.querySelector('mat-icon, [fonticon], [data-mat-icon-name]');
+      const iconName = (
+        icon?.getAttribute('fonticon') ||
+        icon?.getAttribute('data-mat-icon-name') ||
+        icon?.textContent ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      return iconName === 'send' || iconName === 'arrow_upward' || iconName === 'north';
+    });
+    if (iconBtns.length > 0) {
+      return iconBtns[iconBtns.length - 1];
+    }
+
+    // 兜底：在输入框所属容器内找最右侧可用且非语音/加号的按钮
+    const editor = findGeminiEditor();
+    const container =
+      editor?.closest('input-container, .input-area-container, .text-input-field, form, fieldset') ||
+      editor?.parentElement?.parentElement?.parentElement;
+    if (container) {
+      const candidates = Array.from(container.querySelectorAll('button')).filter((btn) => {
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+        if (btn.offsetParent === null) return false;
+        const meta = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''} ${btn.textContent || ''}`;
+        if (/麦克风|语音|mic|voice|添加|上传|add|upload|plus|展开|expand|工具|tools|停止|stop/i.test(meta)) {
+          return false;
+        }
+        return true;
+      });
+      if (candidates.length > 0) {
+        return candidates[candidates.length - 1];
+      }
+    }
     return null;
+  }
+
+  function editorStillHasText() {
+    const editor = findGeminiEditor();
+    if (!editor) return false;
+    const text = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent || '';
+    return text.trim().length > 20;
+  }
+
+  function triggerEnterOnEditor() {
+    const editor = findGeminiEditor();
+    if (!editor) return;
+    editor.focus();
+    const evInit = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    editor.dispatchEvent(new KeyboardEvent('keydown', evInit));
+    editor.dispatchEvent(new KeyboardEvent('keypress', evInit));
+    editor.dispatchEvent(new KeyboardEvent('keyup', evInit));
+  }
+
+  async function ensureFreshGeminiChatIfNeeded() {
+    // 若当前在历史会话页（/app/<id>），在同一标签页内点击「发起新对话」以复用此标签页而不新开窗口
+    if (!/^\/app\/[^/]+/.test(window.location.pathname)) {
+      return;
+    }
+    const newChatSelectors = [
+      '[data-test-id="new-chat-button"] button',
+      '[data-test-id="new-chat-button"] a',
+      '[data-test-id="new-chat-button"]',
+      'a[href="/app"]',
+      'button[aria-label*="发起新对话"]',
+      'button[aria-label*="新对话"]',
+      'button[aria-label*="New chat"]',
+    ];
+    let btn = null;
+    for (const sel of newChatSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        btn = el;
+        break;
+      }
+    }
+    if (!btn) return;
+    btn.click();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (findGeminiEditor() && !editorStillHasText()) {
+        break;
+      }
+    }
   }
 
   function fillPromptIntoEditor(promptText) {
@@ -416,7 +517,35 @@
     const sendBtn = findGeminiSendButton();
     if (sendBtn) {
       sendBtn.click();
-      onSent(true);
+      setTimeout(() => {
+        if (!editorStillHasText() || isGeminiGenerating()) {
+          onSent(true);
+        } else if (attempt < 5) {
+          triggerEnterOnEditor();
+          setTimeout(() => {
+            if (!editorStillHasText() || isGeminiGenerating()) {
+              onSent(true);
+            } else {
+              clickSendWithRetry(attempt + 1, onSent);
+            }
+          }, 450);
+        } else {
+          onSent(false);
+        }
+      }, 500);
+      return;
+    }
+    if (attempt >= 2) {
+      triggerEnterOnEditor();
+      setTimeout(() => {
+        if (!editorStillHasText() || isGeminiGenerating()) {
+          onSent(true);
+        } else if (attempt < 5) {
+          clickSendWithRetry(attempt + 1, onSent);
+        } else {
+          onSent(false);
+        }
+      }, 450);
       return;
     }
     if (attempt < 5) {
@@ -426,9 +555,88 @@
     }
   }
 
+  async function executePendingPrompt(pending, alreadyConsumed = false) {
+    if (!pending || !pending.prompt) return;
+    if (pending.promptId && pending.promptId === lastConsumedPromptId) return;
+
+    await ensureFreshGeminiChatIfNeeded();
+
+    const baselineCount = getGeminiResponseNodes().length;
+    const baselineText = extractLatestGeminiMarkdown();
+
+    const ok = fillPromptIntoEditor(pending.prompt);
+    if (!ok) {
+      setStatus('检测到待投递素材，但未找到 Gemini 输入框，请进入聊天页面后点「拉取并填入日报素材」。');
+      return;
+    }
+
+    lastConsumedPromptId = pending.promptId || `local-${Date.now()}`;
+    lastKnownDateLabel = pending.dateLabel || '';
+    if (!alreadyConsumed && pending.promptId) {
+      await chrome.runtime.sendMessage({
+        type: 'BRIDGE_CONSUME_PROMPT',
+        promptId: pending.promptId,
+      });
+    }
+
+    if (pending.autoSubmit) {
+      setTimeout(() => {
+        clickSendWithRetry(0, (clicked) => {
+          if (clicked) {
+            if (pending.autoReturn) {
+              startAutoReturnWatcher(pending.dateLabel || '', baselineCount, baselineText);
+            } else {
+              setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
+            }
+          } else {
+            setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请手动点发送，完成后点下方按钮回传。`);
+          }
+        });
+      }, 450);
+    } else {
+      setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+    }
+  }
+
+  let bgPort = null;
+  function connectBackgroundPort() {
+    try {
+      const port = chrome.runtime.connect({ name: 'sw-tab-gemini' });
+      bgPort = port;
+      port.onMessage.addListener((msg) => {
+        if (msg?.type === 'RUN_PENDING_PROMPT' && msg.pending) {
+          void executePendingPrompt(msg.pending, true);
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        if (bgPort === port) bgPort = null;
+        setTimeout(connectBackgroundPort, 2000);
+      });
+    } catch {
+      bgPort = null;
+    }
+  }
+
+  connectBackgroundPort();
+  setInterval(() => {
+    if (bgPort) {
+      try {
+        bgPort.postMessage({ type: 'SW_KEEPALIVE' });
+      } catch {
+        bgPort = null;
+        connectBackgroundPort();
+      }
+    } else {
+      connectBackgroundPort();
+    }
+  }, 20000);
+
   async function pollPendingPrompt(manual = false) {
-    if (!manual && document.hidden) return;
-    const res = await chrome.runtime.sendMessage({ type: 'BRIDGE_GET_PENDING_PROMPT' });
+    if (!manual && bgPort) return;
+    const res = await chrome.runtime.sendMessage({
+      type: 'BRIDGE_GET_PENDING_PROMPT',
+      source: 'gemini',
+    });
     if (!res?.ok) {
       if (manual) {
         setStatus(res?.error || '未能连接 ShowWorker，请检查扩展弹窗中的端口和 Token');
@@ -448,43 +656,7 @@
       return;
     }
 
-    if (!manual && pending.promptId === lastConsumedPromptId) {
-      return;
-    }
-
-    const baselineCount = getGeminiResponseNodes().length;
-    const baselineText = extractLatestGeminiMarkdown();
-
-    const ok = fillPromptIntoEditor(pending.prompt);
-    if (!ok) {
-      setStatus('检测到待投递素材，但未找到 Gemini 输入框，请进入聊天页面后点「拉取并填入日报素材」。');
-      return;
-    }
-
-    lastConsumedPromptId = pending.promptId;
-    lastKnownDateLabel = pending.dateLabel || '';
-    await chrome.runtime.sendMessage({
-      type: 'BRIDGE_CONSUME_PROMPT',
-      promptId: pending.promptId,
-    });
-
-    if (pending.autoSubmit) {
-      setTimeout(() => {
-        clickSendWithRetry(0, (clicked) => {
-          if (clicked) {
-            if (pending.autoReturn) {
-              startAutoReturnWatcher(pending.dateLabel || '', baselineCount, baselineText);
-            } else {
-              setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
-            }
-          } else {
-            setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请手动点发送，完成后点下方按钮回传。`);
-          }
-        });
-      }, 450);
-    } else {
-      setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
-    }
+    await executePendingPrompt(pending, false);
   }
 
   fillBtn.addEventListener('click', () => {

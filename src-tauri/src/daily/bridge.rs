@@ -24,6 +24,8 @@ pub struct PendingGeminiPrompt {
     pub auto_submit: bool,
     #[serde(default)]
     pub auto_return: bool,
+    #[serde(default)]
+    pub reused_existing_tab: bool,
     pub created_at: String,
 }
 
@@ -68,6 +70,20 @@ pub struct DailyBridgeRuntime {
     pub pending_prompt: Option<PendingGeminiPrompt>,
     pub last_gpt_sync_at: Option<String>,
     pub latest_report: Option<IncomingDailyReport>,
+    pub last_gemini_tab_seen_ms: i64,
+    pub last_chatgpt_tab_seen_ms: i64,
+}
+
+impl DailyBridgeRuntime {
+    pub fn has_live_tab(&self, target: &str) -> bool {
+        let now_ms = Local::now().timestamp_millis();
+        let last_seen = if target == "chatgpt" {
+            self.last_chatgpt_tab_seen_ms
+        } else {
+            self.last_gemini_tab_seen_ms
+        };
+        last_seen > 0 && now_ms.saturating_sub(last_seen) <= 12_000
+    }
 }
 
 pub type SharedBridgeState = Arc<Mutex<DailyBridgeRuntime>>;
@@ -200,8 +216,31 @@ fn is_allowed_origin(origin: &str) -> bool {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+fn parse_query_u32(query: &str, key: &str) -> Option<u32> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn parse_query_str<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
@@ -228,7 +267,12 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_uppercase();
     let raw_target = parts.next()?;
-    let path = raw_target.split('?').next().unwrap_or(raw_target).to_string();
+    let (path_part, query_part) = raw_target
+        .split_once('?')
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or_else(|| (raw_target.to_string(), String::new()));
+    let path = path_part;
+    let query = query_part;
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -260,6 +304,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     Some(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -363,7 +408,21 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/bridge/pending-prompt") => {
-            let pending = state.lock().ok().and_then(|rt| rt.pending_prompt.clone());
+            let now_ms = Local::now().timestamp_millis();
+            let gemini_tabs = parse_query_u32(&req.query, "geminiTabs").unwrap_or(0);
+            let chatgpt_tabs = parse_query_u32(&req.query, "chatgptTabs").unwrap_or(0);
+            let source_hint = parse_query_str(&req.query, "source").unwrap_or("");
+            let pending = if let Ok(mut rt) = state.lock() {
+                if gemini_tabs > 0 || source_hint == "gemini" {
+                    rt.last_gemini_tab_seen_ms = now_ms;
+                }
+                if chatgpt_tabs > 0 || source_hint == "chatgpt" {
+                    rt.last_chatgpt_tab_seen_ms = now_ms;
+                }
+                rt.pending_prompt.clone()
+            } else {
+                None
+            };
             let body = serde_json::json!({ "ok": true, "pendingPrompt": pending }).to_string();
             send_http_response(&mut stream, 200, "OK", origin, &body);
         }

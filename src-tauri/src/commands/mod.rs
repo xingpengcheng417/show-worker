@@ -440,6 +440,11 @@ pub fn daily_queue_gemini_prompt(
         Some("chatgpt") | Some("gpt") => "chatgpt".to_string(),
         _ => "gemini".to_string(),
     };
+    let has_existing_tab = state
+        .daily_bridge
+        .lock()
+        .map(|rt| rt.has_live_tab(&resolved_target))
+        .unwrap_or(false);
     let item = PendingGeminiPrompt {
         prompt_id: format!("prompt-{}", Local::now().timestamp_millis()),
         target: resolved_target.clone(),
@@ -447,12 +452,13 @@ pub fn daily_queue_gemini_prompt(
         prompt: trimmed.to_string(),
         auto_submit,
         auto_return: auto_return.unwrap_or(auto_submit),
+        reused_existing_tab: has_existing_tab,
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     if let Ok(mut rt) = state.daily_bridge.lock() {
         rt.pending_prompt = Some(item.clone());
     }
-    if open_browser {
+    if open_browser && !has_existing_tab {
         let url = if resolved_target == "chatgpt" {
             "https://chatgpt.com/"
         } else {

@@ -397,11 +397,92 @@
     }, 900);
   }
 
+  function editorStillHasText() {
+    const editor = findChatGptEditor();
+    if (!editor) return false;
+    const text = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent || '';
+    return text.trim().length > 20;
+  }
+
+  function triggerEnterOnChatGptEditor() {
+    const editor = findChatGptEditor();
+    if (!editor) return;
+    editor.focus();
+    const evInit = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    editor.dispatchEvent(new KeyboardEvent('keydown', evInit));
+    editor.dispatchEvent(new KeyboardEvent('keyup', evInit));
+  }
+
+  async function ensureFreshChatGptIfNeeded() {
+    if (!/^\/c\/[^/]+/.test(window.location.pathname)) {
+      return;
+    }
+    const newChatSelectors = [
+      'a[data-testid="create-new-chat-button"]',
+      'button[data-testid="create-new-chat-button"]',
+      'a[href="/"]',
+      'button[aria-label*="New chat"]',
+      'button[aria-label*="新聊天"]',
+    ];
+    let btn = null;
+    for (const sel of newChatSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        btn = el;
+        break;
+      }
+    }
+    if (!btn) return;
+    btn.click();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (findChatGptEditor() && !editorStillHasText()) {
+        break;
+      }
+    }
+  }
+
   function clickSendWithRetry(attempt, onSent) {
     const sendBtn = findChatGptSendButton();
     if (sendBtn) {
       sendBtn.click();
-      onSent(true);
+      setTimeout(() => {
+        if (!editorStillHasText() || isChatGptGenerating()) {
+          onSent(true);
+        } else if (attempt < 5) {
+          triggerEnterOnChatGptEditor();
+          setTimeout(() => {
+            if (!editorStillHasText() || isChatGptGenerating()) {
+              onSent(true);
+            } else {
+              clickSendWithRetry(attempt + 1, onSent);
+            }
+          }, 450);
+        } else {
+          onSent(false);
+        }
+      }, 500);
+      return;
+    }
+    if (attempt >= 2) {
+      triggerEnterOnChatGptEditor();
+      setTimeout(() => {
+        if (!editorStillHasText() || isChatGptGenerating()) {
+          onSent(true);
+        } else if (attempt < 5) {
+          clickSendWithRetry(attempt + 1, onSent);
+        } else {
+          onSent(false);
+        }
+      }, 450);
       return;
     }
     if (attempt < 5) {
@@ -411,30 +492,11 @@
     }
   }
 
-  async function pollPendingPrompt(manual = false) {
-    if (!manual && document.hidden) return;
-    const res = await chrome.runtime.sendMessage({ type: 'BRIDGE_GET_PENDING_PROMPT' });
-    if (!res?.ok) {
-      if (manual) {
-        setStatus(res?.error || '未能连接 ShowWorker，请检查扩展弹窗中的端口与配对 Token');
-      }
-      return;
-    }
+  async function executePendingPrompt(pending, alreadyConsumed = false) {
+    if (!pending || !pending.prompt) return;
+    if (pending.promptId && pending.promptId === lastConsumedPromptId) return;
 
-    const pending = res.data?.pendingPrompt;
-    if (!pending || !pending.prompt) {
-      if (manual) {
-        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「网页端 GPT 一键生成」。');
-      }
-      return;
-    }
-
-    if (!manual && pending.target && pending.target !== 'chatgpt') {
-      return;
-    }
-    if (!manual && pending.promptId === lastConsumedPromptId) {
-      return;
-    }
+    await ensureFreshChatGptIfNeeded();
 
     const baselineCount = getChatGptAssistantNodes().length;
     const baselineText = extractLatestChatGptMarkdown();
@@ -445,12 +507,14 @@
       return;
     }
 
-    lastConsumedPromptId = pending.promptId;
+    lastConsumedPromptId = pending.promptId || `local-${Date.now()}`;
     lastKnownDateLabel = pending.dateLabel || '';
-    await chrome.runtime.sendMessage({
-      type: 'BRIDGE_CONSUME_PROMPT',
-      promptId: pending.promptId,
-    });
+    if (!alreadyConsumed && pending.promptId) {
+      await chrome.runtime.sendMessage({
+        type: 'BRIDGE_CONSUME_PROMPT',
+        promptId: pending.promptId,
+      });
+    }
 
     if (pending.autoSubmit) {
       setTimeout(() => {
@@ -469,6 +533,67 @@
     } else {
       setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
     }
+  }
+
+  let bgPort = null;
+  function connectBackgroundPort() {
+    try {
+      const port = chrome.runtime.connect({ name: 'sw-tab-chatgpt' });
+      bgPort = port;
+      port.onMessage.addListener((msg) => {
+        if (msg?.type === 'RUN_PENDING_PROMPT' && msg.pending) {
+          void executePendingPrompt(msg.pending, true);
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        if (bgPort === port) bgPort = null;
+        setTimeout(connectBackgroundPort, 2000);
+      });
+    } catch {
+      bgPort = null;
+    }
+  }
+
+  connectBackgroundPort();
+  setInterval(() => {
+    if (bgPort) {
+      try {
+        bgPort.postMessage({ type: 'SW_KEEPALIVE' });
+      } catch {
+        bgPort = null;
+        connectBackgroundPort();
+      }
+    } else {
+      connectBackgroundPort();
+    }
+  }, 20000);
+
+  async function pollPendingPrompt(manual = false) {
+    if (!manual && bgPort) return;
+    const res = await chrome.runtime.sendMessage({
+      type: 'BRIDGE_GET_PENDING_PROMPT',
+      source: 'chatgpt',
+    });
+    if (!res?.ok) {
+      if (manual) {
+        setStatus(res?.error || '未能连接 ShowWorker，请检查扩展弹窗中的端口与配对 Token');
+      }
+      return;
+    }
+
+    const pending = res.data?.pendingPrompt;
+    if (!pending || !pending.prompt) {
+      if (manual) {
+        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「网页端 GPT 一键生成」。');
+      }
+      return;
+    }
+
+    if (!manual && pending.target && pending.target !== 'chatgpt') {
+      return;
+    }
+
+    await executePendingPrompt(pending, false);
   }
 
   fillBtn.addEventListener('click', () => {

@@ -1,5 +1,14 @@
 const DEFAULT_PORT = 27182;
 
+const activePorts = {
+  gemini: new Set(),
+  chatgpt: new Set(),
+};
+
+let bgPollTimer = null;
+let bgPollingInFlight = false;
+let lastDispatchedPromptId = '';
+
 async function getBridgeConfig() {
   const data = await chrome.storage.local.get({
     bridgePort: DEFAULT_PORT,
@@ -42,6 +51,96 @@ async function bridgeRequest(path, method = 'GET', body = null) {
   return { ok: true, status: resp.status, data: json };
 }
 
+function pickPreferredPort(target) {
+  const ports = Array.from(activePorts[target] || []);
+  if (ports.length === 0) return null;
+  const activeTabPort = ports.find((p) => p.sender?.tab?.active);
+  return activeTabPort || ports[ports.length - 1];
+}
+
+async function pollBridgeForOpenTabs() {
+  if (bgPollingInFlight) return;
+  const geminiCount = activePorts.gemini.size;
+  const chatgptCount = activePorts.chatgpt.size;
+  if (geminiCount === 0 && chatgptCount === 0) {
+    stopBgPoller();
+    return;
+  }
+
+  bgPollingInFlight = true;
+  try {
+    const res = await bridgeRequest(
+      `/api/bridge/pending-prompt?geminiTabs=${geminiCount}&chatgptTabs=${chatgptCount}`,
+      'GET',
+    );
+    if (!res?.ok) return;
+    const pending = res.data?.pendingPrompt;
+    if (!pending || !pending.prompt || pending.promptId === lastDispatchedPromptId) {
+      return;
+    }
+
+    const target = pending.target === 'chatgpt' ? 'chatgpt' : 'gemini';
+    const port = pickPreferredPort(target);
+    if (!port) return;
+
+    lastDispatchedPromptId = pending.promptId;
+    await bridgeRequest('/api/bridge/prompt-consumed', 'POST', {
+      promptId: pending.promptId,
+    });
+
+    try {
+      port.postMessage({ type: 'RUN_PENDING_PROMPT', pending });
+    } catch {
+      activePorts[target].delete(port);
+    }
+  } catch {
+    // ShowWorker 未启动或网络暂不可用时静默跳过
+  } finally {
+    bgPollingInFlight = false;
+  }
+}
+
+function ensureBgPoller() {
+  if (bgPollTimer) return;
+  void pollBridgeForOpenTabs();
+  bgPollTimer = setInterval(() => {
+    void pollBridgeForOpenTabs();
+  }, 1500);
+}
+
+function stopBgPoller() {
+  if (bgPollTimer) {
+    clearInterval(bgPollTimer);
+    bgPollTimer = null;
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  const target =
+    port.name === 'sw-tab-chatgpt'
+      ? 'chatgpt'
+      : port.name === 'sw-tab-gemini'
+        ? 'gemini'
+        : null;
+  if (!target) return;
+
+  activePorts[target].add(port);
+  ensureBgPoller();
+
+  port.onMessage.addListener((msg) => {
+    if (msg?.type === 'SW_KEEPALIVE') {
+      ensureBgPoller();
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    activePorts[target].delete(port);
+    if (activePorts.gemini.size === 0 && activePorts.chatgpt.size === 0) {
+      stopBgPoller();
+    }
+  });
+});
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
@@ -52,7 +151,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         case 'BRIDGE_GET_PENDING_PROMPT': {
-          const res = await bridgeRequest('/api/bridge/pending-prompt', 'GET');
+          const src = message.source ? `?source=${encodeURIComponent(message.source)}` : '';
+          const res = await bridgeRequest(`/api/bridge/pending-prompt${src}`, 'GET');
           sendResponse(res);
           return;
         }
