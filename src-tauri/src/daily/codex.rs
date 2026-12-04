@@ -37,7 +37,20 @@ pub fn scan_default(start: NaiveDate, end: NaiveDate) -> (Vec<DailyConversation>
 
 fn is_codex_injected_prompt(text: &str) -> bool {
     let t = text.trim_start();
+    if t.starts_with('[') {
+        if let Some(rest) = t.strip_prefix('[') {
+            if let Some((digits, after)) = rest.split_once(']') {
+                if !digits.is_empty()
+                    && digits.chars().all(|c| c.is_ascii_digit())
+                    && after.trim_start().starts_with("tool ")
+                {
+                    return true;
+                }
+            }
+        }
+    }
     t.starts_with("# AGENTS.md instructions")
+        || t.starts_with("# Files mentioned by the user:")
         || t.starts_with("<environment_context>")
         || t.starts_with("<permissions")
         || t.starts_with("<INSTRUCTIONS>")
@@ -47,7 +60,19 @@ fn is_codex_injected_prompt(text: &str) -> bool {
         || t.starts_with("<SYSTEM_MESSAGE>")
         || t.starts_with(">>> RETAINED USER INSTRUCTIONS")
         || t.starts_with("The following is the Codex agent history")
+        || t.starts_with("Continue the same review conversation")
         || t.starts_with("Host Notice:")
+}
+
+fn is_codex_subagent_source(payload: &Value) -> bool {
+    match payload.get("source") {
+        Some(Value::Object(map)) => map.contains_key("subagent"),
+        Some(Value::String(s)) => {
+            let low = s.to_ascii_lowercase();
+            low == "subagent" || low == "guardian"
+        }
+        _ => false,
+    }
 }
 
 fn is_codex_internal_approval_json(text: &str) -> bool {
@@ -161,6 +186,10 @@ pub fn parse_session_file(
         };
 
         if kind == "session_meta" {
+            // 跳过 Codex 内部子代理（如 guardian 安全审批、thread_spawn 辅助子线程）
+            if is_codex_subagent_source(payload) {
+                return None;
+            }
             if let Some(sid) = payload
                 .get("id")
                 .or_else(|| payload.get("session_id"))
@@ -332,12 +361,39 @@ pub fn parse_session_file(
     })
 }
 
+fn collect_recent_jsonl_recursive(dir: &Path, min_modified_date: NaiveDate, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_recent_jsonl_recursive(&p, min_modified_date, out, seen);
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&p) {
+            if let Ok(modified) = meta.modified() {
+                let d = DateTime::<Local>::from(modified).date_naive();
+                if d < min_modified_date {
+                    continue;
+                }
+            }
+        }
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    }
+}
+
 pub fn scan_codex_dir(codex_dir: &Path, start: NaiveDate, end: NaiveDate) -> Vec<DailyConversation> {
     let history_map = load_history_map(codex_dir, start, end);
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
 
-    // 扫描 sessions/YYYY/MM/DD（前后各扩 1 天兜底 UTC 与本地时区跨天）
+    // 1. 扫描目标日期目录 sessions/YYYY/MM/DD（前后各扩 1 天兜底 UTC 与本地时区跨天）
     let sessions_root = codex_dir.join("sessions");
     if sessions_root.is_dir() {
         let mut cursor = start - Duration::days(1);
@@ -357,28 +413,25 @@ pub fn scan_codex_dir(codex_dir: &Path, start: NaiveDate, end: NaiveDate) -> Vec
             }
             cursor += Duration::days(1);
         }
+
+        // 2. 递归扫描 sessions 下近期修改过的长会话（如数周前创建、今日继续续聊的线程）
+        collect_recent_jsonl_recursive(
+            &sessions_root,
+            start - Duration::days(1),
+            &mut candidate_files,
+            &mut seen_paths,
+        );
     }
 
-    // 兼顾 archived_sessions 下在日期范围内修改过的 jsonl
+    // 3. 兼顾 archived_sessions 下在日期范围内修改过的 jsonl
     let archived_root = codex_dir.join("archived_sessions");
-    if let Ok(entries) = fs::read_dir(&archived_root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            if let Ok(meta) = fs::metadata(&p) {
-                if let Ok(modified) = meta.modified() {
-                    let d = DateTime::<Local>::from(modified).date_naive();
-                    if d < start - Duration::days(1) {
-                        continue;
-                    }
-                }
-            }
-            if seen_paths.insert(p.clone()) {
-                candidate_files.push(p);
-            }
-        }
+    if archived_root.is_dir() {
+        collect_recent_jsonl_recursive(
+            &archived_root,
+            start - Duration::days(1),
+            &mut candidate_files,
+            &mut seen_paths,
+        );
     }
 
     let mut results = Vec::new();
@@ -423,5 +476,29 @@ mod tests {
         assert_eq!(parsed.turns.len(), 2);
         assert_eq!(parsed.turns[0].text, "优化导出报表接口慢查询");
         assert!(parsed.turns[1].text.contains("复合索引"));
+    }
+
+    #[test]
+    fn parse_codex_session_skips_guardian_subagent_and_tool_echoes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sw_codex_guardian_{stamp}.jsonl"));
+        let sample = concat!(
+            r##"{"timestamp":"2026-12-03T08:46:53Z","type":"session_meta","payload":{"id":"sess-guard","source":{"subagent":{"other":"guardian"}},"cwd":"D:\\project\\HES2\\web"}}"##,
+            "\n",
+            r##"{"timestamp":"2026-12-03T08:46:54Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":" [455] tool exec call: SELECT 1"}]}}"##,
+            "\n"
+        );
+        fs::write(&tmp, sample).unwrap();
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let parsed = parse_session_file(&tmp, &HashMap::new(), date, date);
+        let _ = fs::remove_file(&tmp);
+
+        assert!(parsed.is_none());
+        assert!(is_codex_injected_prompt("[455] tool exec call: SELECT 1"));
+        assert!(is_codex_injected_prompt("# Files mentioned by the user:\n## img.png"));
     }
 }

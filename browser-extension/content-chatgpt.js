@@ -321,6 +321,15 @@
     }
   }
 
+  function isModelRefusalText(text) {
+    const t = (text || '').trim();
+    if (!t || t.length > 140) return false;
+    return (
+      /我只是一个语言模型|无法提供这方面的帮助|无法协助|不能提供.*帮助|抱歉.*无法完成/i.test(t) ||
+      /I'?m just a language model|I cannot help with that|I can'?t assist with that/i.test(t)
+    );
+  }
+
   function startAutoReturnWatcher(dateLabel, baselineCount, baselineText) {
     stopAutoReturnWatcher();
     const startedAt = Date.now();
@@ -338,11 +347,20 @@
 
       const nodes = getChatGptAssistantNodes();
       const latest = extractLatestChatGptMarkdown();
-      const hasNewReply =
-        (nodes.length > baselineCount || (latest && latest !== baselineText)) &&
-        latest.length >= 25;
+      const changed = nodes.length > baselineCount || (latest && latest !== baselineText);
+      if (!changed) {
+        return;
+      }
 
-      if (!hasNewReply) {
+      if (!isChatGptGenerating() && isModelRefusalText(latest)) {
+        stopAutoReturnWatcher();
+        setStatus(
+          '⚠️ ChatGPT 触发了安全拒答：请回 ShowWorker 取消勾选涉及代理/脚本/敏感词的个人会话后重试。',
+        );
+        return;
+      }
+
+      if (latest.length < 25) {
         return;
       }
 
