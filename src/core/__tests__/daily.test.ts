@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DailyConversation } from '@/core/models';
 import {
   formatDateRangeLabel,
+  formatTokenCount,
   getPresetDateRange,
   groupConversationsByProject,
 } from '@/services/daily/dailyService';
@@ -32,8 +33,8 @@ const sampleConvs: DailyConversation[] = [
     turns: [],
   },
   {
-    id: 'chatgpt:3',
-    source: 'chatgpt',
+    id: 'claude:3',
+    source: 'claude',
     title: '架构讨论',
     projectName: '通用 / 未归类',
     startedAt: '2026-12-04 11:00:00',
@@ -64,9 +65,16 @@ describe('AI 日报辅助逻辑', () => {
     expect(formatDateRangeLabel('2026-11-28', '2026-12-04')).toBe('2026-11-28_2026-12-04');
   });
 
+  it('正确格式化 Token 数量显示', () => {
+    expect(formatTokenCount(0)).toBe('0');
+    expect(formatTokenCount(820)).toBe('820');
+    expect(formatTokenCount(14500)).toBe('14.5K');
+    expect(formatTokenCount(2_340_000)).toBe('2.34M');
+  });
+
   it('按项目分组并支持手工重命名归类且未归类排在最后', () => {
     const groups = groupConversationsByProject(sampleConvs, {
-      'chatgpt:3': 'show-worker',
+      'claude:3': 'show-worker',
     });
     expect(groups.map((g) => g.projectName)).toEqual(['show-worker', 'HES2']);
     expect(groups[0].conversations.length).toBe(2);

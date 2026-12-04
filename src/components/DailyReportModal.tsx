@@ -1,42 +1,47 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Check,
   ClipboardCopy,
   ClipboardPaste,
   ExternalLink,
-  FileJson,
   FolderOpen,
+  Gauge,
+  Loader2,
   Pencil,
   Plug,
   RefreshCw,
-  Send,
   ShieldCheck,
   Sparkles,
-  Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
+  AllQuotasSummary,
   ConversationSource,
   DailyBridgeInfo,
   DailyConversation,
   DailyPromptResult,
   DailyRedactionConfig,
   DailyTemplateId,
+  DetectedGeneratorProvider,
+  DirectGeneratorProviderId,
   IncomingDailyReport,
+  ProviderQuotaInfo,
   SourceScanStat,
 } from '@/core/models';
 import {
-  addManualGptNote,
   buildDailyPrompt,
-  deleteGptSession,
+  detectGeneratorProviders,
   formatDateRangeLabel,
+  formatTokenCount,
+  generateDailyReportDirect,
   getDailyBridgeInfo,
+  getDailyQuotas,
   getPresetDateRange,
   groupConversationsByProject,
-  importGptExportDialog,
   openExtensionFolder,
-  openWebUrl,
-  queueGeminiPrompt,
+  queueWebPrompt,
   saveDailyReport,
   scanDailyConversations,
   type DatePreset,
@@ -44,6 +49,29 @@ import {
 
 const REDACTION_PREFS_KEY = 'showworker:daily-redaction:v1';
 const PROJECT_OVERRIDES_KEY = 'showworker:daily-project-overrides:v1';
+const GENERATOR_PREFS_KEY = 'showworker:daily-generator-prefs:v1';
+
+interface GeneratorPrefs {
+  provider: DirectGeneratorProviderId;
+  autoSaveAfterGenerate: boolean;
+  openaiBaseUrl: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  geminiApiKey: string;
+  geminiModel: string;
+  cliModel: string;
+}
+
+const DEFAULT_GENERATOR_PREFS: GeneratorPrefs = {
+  provider: 'codex_cli',
+  autoSaveAfterGenerate: false,
+  openaiBaseUrl: 'http://127.0.0.1:8788/v1',
+  openaiApiKey: '',
+  openaiModel: 'deepseek-v4.1-flash',
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-flash',
+  cliModel: '',
+};
 
 interface DailyReportModalProps {
   open: boolean;
@@ -64,6 +92,8 @@ const DEFAULT_REDACTION: DailyRedactionConfig = {
   customKeywords: [],
 };
 
+const PRIMARY_SOURCES: ConversationSource[] = ['antigravity', 'codex', 'claude'];
+
 function loadSavedRedaction(): DailyRedactionConfig {
   try {
     const raw = localStorage.getItem(REDACTION_PREFS_KEY);
@@ -83,14 +113,127 @@ function loadProjectOverrides(): Record<string, string> {
   }
 }
 
+function loadGeneratorPrefs(): GeneratorPrefs {
+  try {
+    const raw = localStorage.getItem(GENERATOR_PREFS_KEY);
+    if (!raw) return DEFAULT_GENERATOR_PREFS;
+    return { ...DEFAULT_GENERATOR_PREFS, ...(JSON.parse(raw) as Partial<GeneratorPrefs>) };
+  } catch {
+    return DEFAULT_GENERATOR_PREFS;
+  }
+}
+
 function sourceBadgeStyle(source: ConversationSource): { label: string; bg: string; color: string } {
   if (source === 'antigravity') {
-    return { label: '反重力', bg: 'rgba(37, 99, 235, 0.14)', color: '#2563eb' };
+    return { label: 'Antigravity', bg: 'rgba(37, 99, 235, 0.14)', color: '#2563eb' };
   }
   if (source === 'codex') {
     return { label: 'Codex', bg: 'rgba(124, 58, 237, 0.14)', color: '#7c3aed' };
   }
+  if (source === 'claude') {
+    return { label: 'Claude', bg: 'rgba(217, 119, 6, 0.14)', color: '#d97706' };
+  }
   return { label: 'ChatGPT', bg: 'rgba(16, 163, 127, 0.14)', color: '#0f9d76' };
+}
+
+function QuotaProviderCard({ info }: { info: ProviderQuotaInfo }) {
+  const badge = sourceBadgeStyle(info.source);
+  return (
+    <div
+      className="rounded-xl border px-3 py-2 flex flex-col justify-between gap-1.5"
+      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span
+            className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+            style={{ backgroundColor: badge.bg, color: badge.color }}
+          >
+            {info.displayName}
+          </span>
+          {info.planLabel && (
+            <span className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+              {info.planLabel}
+            </span>
+          )}
+        </div>
+        <span
+          className="text-[10px] flex items-center gap-1 shrink-0"
+          style={{ color: info.cliReady ? '#10b981' : 'var(--text-muted)' }}
+          title={info.note || ''}
+        >
+          <span
+            className="w-1.5 h-1.5 rounded-full inline-block"
+            style={{ backgroundColor: info.cliReady ? '#10b981' : '#94a3b8' }}
+          />
+          {info.cliReady ? 'CLI 直连可用' : '本地日志'}
+        </span>
+      </div>
+
+      {info.windows.length > 0 ? (
+        <div className="space-y-1.5">
+          {info.windows.map((w) => {
+            const barColor =
+              w.usedPercent >= 85 ? '#ef4444' : w.usedPercent >= 60 ? '#f59e0b' : '#10b981';
+            return (
+              <div key={w.label} className="space-y-0.5">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    {w.label}
+                    {w.resetsAt ? ` · ${w.resetsAt}` : ''}
+                  </span>
+                  <span className="font-editor-mono font-semibold">
+                    剩 {Math.round(w.remainingPercent)}%
+                  </span>
+                </div>
+                <div
+                  className="w-full h-1.5 rounded-full overflow-hidden"
+                  style={{ backgroundColor: 'var(--border-subtle)' }}
+                >
+                  <div
+                    className="h-full rounded-full"
+                    style={{ width: `${Math.min(100, Math.max(2, w.usedPercent))}%`, backgroundColor: barColor }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <div>
+            <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              今日 Token
+            </div>
+            <div className="font-editor-mono font-semibold">
+              {formatTokenCount(info.todayTokens)}
+              <span className="text-[10px] font-normal ml-1" style={{ color: 'var(--text-muted)' }}>
+                ({info.todayCalls}次)
+              </span>
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              近 7 天 Token
+            </div>
+            <div className="font-editor-mono font-semibold">
+              {formatTokenCount(info.weekTokens)}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {info.topModels.length > 0 ? (
+        <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }} title={info.topModels.map((m) => `${m.model}: ${formatTokenCount(m.totalTokens)}`).join(' / ')}>
+          常用：{info.topModels[0].model}
+        </div>
+      ) : (
+        <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+          今日 {formatTokenCount(info.todayTokens)} · 7日 {formatTokenCount(info.weekTokens)}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function DailyReportModal({
@@ -107,10 +250,10 @@ export function DailyReportModal({
   const [startDate, setStartDate] = useState(initialToday.startDate);
   const [endDate, setEndDate] = useState(initialToday.endDate);
   const [activePreset, setActivePreset] = useState<DatePreset | 'custom'>('today');
-  const [enabledSources, setEnabledSources] = useState<Record<ConversationSource, boolean>>({
+  const [enabledSources, setEnabledSources] = useState<Record<'antigravity' | 'codex' | 'claude', boolean>>({
     antigravity: true,
     codex: true,
-    chatgpt: true,
+    claude: true,
   });
 
   const [scanning, setScanning] = useState(false);
@@ -121,14 +264,14 @@ export function DailyReportModal({
   const [editingProjectConvId, setEditingProjectConvId] = useState<string | null>(null);
   const [editingProjectValue, setEditingProjectValue] = useState('');
 
-  const [templateId, setTemplateId] = useState<DailyTemplateId>('project_bullets');
+  const [templateId, setTemplateId] = useState<DailyTemplateId>('project_compact');
   const [maxChars, setMaxChars] = useState<number>(16000);
   const [customInstruction, setCustomInstruction] = useState('');
   const [redaction, setRedaction] = useState<DailyRedactionConfig>(loadSavedRedaction);
   const [customKeywordsInput, setCustomKeywordsInput] = useState(
     () => loadSavedRedaction().customKeywords.join(', '),
   );
-  const [autoSubmitGemini, setAutoSubmitGemini] = useState(false);
+  const [autoSubmitWeb, setAutoSubmitWeb] = useState(true);
 
   const [promptResult, setPromptResult] = useState<DailyPromptResult | null>(null);
   const [promptText, setPromptText] = useState('');
@@ -137,15 +280,19 @@ export function DailyReportModal({
   const [rightTab, setRightTab] = useState<'prompt' | 'report'>('prompt');
   const [reportDraft, setReportDraft] = useState('');
   const [savingReport, setSavingReport] = useState(false);
+  const [generatingDirect, setGeneratingDirect] = useState(false);
+  const [lastGenerateMeta, setLastGenerateMeta] = useState<string | null>(null);
+
+  const [providers, setProviders] = useState<DetectedGeneratorProvider[]>([]);
+  const [genPrefs, setGenPrefs] = useState<GeneratorPrefs>(loadGeneratorPrefs);
+
+  const [quotas, setQuotas] = useState<AllQuotasSummary | null>(null);
+  const [loadingQuotas, setLoadingQuotas] = useState(false);
+  const [showQuotasBar, setShowQuotasBar] = useState(true);
 
   const [bridgeInfo, setBridgeInfo] = useState<DailyBridgeInfo | null>(null);
   const [showBridgePanel, setShowBridgePanel] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
-
-  const [showManualGpt, setShowManualGpt] = useState(false);
-  const [manualGptTitle, setManualGptTitle] = useState('');
-  const [manualGptProject, setManualGptProject] = useState('');
-  const [manualGptContent, setManualGptContent] = useState('');
 
   const dateLabel = useMemo(
     () => formatDateRangeLabel(startDate, endDate),
@@ -156,7 +303,7 @@ export function DailyReportModal({
     const out: ConversationSource[] = [];
     if (enabledSources.antigravity) out.push('antigravity');
     if (enabledSources.codex) out.push('codex');
-    if (enabledSources.chatgpt) out.push('chatgpt');
+    if (enabledSources.claude) out.push('claude');
     return out;
   }, [enabledSources]);
 
@@ -177,12 +324,49 @@ export function DailyReportModal({
     return list;
   }, [groupedProjects, selectedIds]);
 
-  const refreshBridgeInfo = useCallback(async () => {
+  const updateGenPrefs = (patch: Partial<GeneratorPrefs>) => {
+    setGenPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      localStorage.setItem(GENERATOR_PREFS_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const refreshBridgeAndProviders = useCallback(async () => {
     try {
-      const info = await getDailyBridgeInfo();
+      const [info, detected] = await Promise.all([
+        getDailyBridgeInfo(),
+        detectGeneratorProviders(),
+      ]);
       setBridgeInfo(info);
+      setProviders(detected);
+      // 若当前默认选中的本地 CLI 不可用，自动切换到第一个可用的本地 CLI
+      setGenPrefs((prev) => {
+        const cur = detected.find((p) => p.id === prev.provider);
+        if (cur && !cur.available) {
+          const fallback = detected.find((p) => p.available);
+          if (fallback) {
+            const next = { ...prev, provider: fallback.id as DirectGeneratorProviderId };
+            localStorage.setItem(GENERATOR_PREFS_KEY, JSON.stringify(next));
+            return next;
+          }
+        }
+        return prev;
+      });
     } catch {
-      // ignore in preview mode
+      // ignore in web preview
+    }
+  }, []);
+
+  const refreshQuotas = useCallback(async () => {
+    setLoadingQuotas(true);
+    try {
+      const res = await getDailyQuotas();
+      setQuotas(res);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingQuotas(false);
     }
   }, []);
 
@@ -208,13 +392,15 @@ export function DailyReportModal({
 
   useEffect(() => {
     if (!open) return;
-    void refreshBridgeInfo();
+    void refreshBridgeAndProviders();
+    void refreshQuotas();
     void runScan();
-  }, [open, runScan, refreshBridgeInfo, gptSyncVersion]);
+  }, [open, runScan, refreshBridgeAndProviders, refreshQuotas, gptSyncVersion]);
 
   useEffect(() => {
     if (!incomingReport) return;
     setReportDraft(incomingReport.markdown);
+    setLastGenerateMeta(`浏览器插件回传（${incomingReport.receivedAt}）`);
     setRightTab('report');
   }, [incomingReport]);
 
@@ -244,7 +430,7 @@ export function DailyReportModal({
         .finally(() => {
           if (!cancelled) setBuildingPrompt(false);
         });
-    }, 180);
+    }, 150);
 
     return () => {
       cancelled = true;
@@ -317,71 +503,83 @@ export function DailyReportModal({
     }
   };
 
-  const handleSendToGemini = async () => {
+  const handleDirectGenerate = async () => {
     if (!promptText.trim() || selectedConversations.length === 0) {
       onNotify('请先在左侧勾选至少一条工作对话记录');
       return;
     }
+    setGeneratingDirect(true);
+    try {
+      const model =
+        genPrefs.provider === 'openai_api'
+          ? genPrefs.openaiModel
+          : genPrefs.provider === 'gemini_api'
+            ? genPrefs.geminiModel
+            : genPrefs.cliModel;
+      const apiKey =
+        genPrefs.provider === 'openai_api'
+          ? genPrefs.openaiApiKey
+          : genPrefs.provider === 'gemini_api'
+            ? genPrefs.geminiApiKey
+            : undefined;
+      const apiBaseUrl =
+        genPrefs.provider === 'openai_api' ? genPrefs.openaiBaseUrl : undefined;
+
+      const res = await generateDailyReportDirect({
+        provider: genPrefs.provider,
+        prompt: promptText,
+        model,
+        apiBaseUrl,
+        apiKey,
+      });
+
+      const providerLabel =
+        providers.find((p) => p.id === res.provider)?.label ?? res.provider;
+      const sec = (res.elapsedMs / 1000).toFixed(1);
+      setReportDraft(res.markdown);
+      setLastGenerateMeta(`${providerLabel} 直接生成（耗时 ${sec}s）`);
+      setRightTab('report');
+
+      if (genPrefs.autoSaveAfterGenerate && workspaceRoot) {
+        const savedPath = await saveDailyReport(workspaceRoot, dateLabel, res.markdown);
+        onClearIncomingReport();
+        await onSavedReport(savedPath);
+        onNotify(`已由 ${providerLabel} 生成并打开：daily/${dateLabel}-日报.md（${sec}s）`);
+        onClose();
+      } else {
+        onNotify(`已由 ${providerLabel} 自动生成并回填日报（耗时 ${sec}s），核对后点保存即可`);
+      }
+      void refreshQuotas();
+    } catch (err) {
+      onNotify(`一键生成失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setGeneratingDirect(false);
+    }
+  };
+
+  const handleSendToWeb = async (target: 'gemini' | 'chatgpt') => {
+    if (!promptText.trim() || selectedConversations.length === 0) {
+      onNotify('请先在左侧勾选至少一条工作对话记录');
+      return;
+    }
+    const label = target === 'chatgpt' ? 'ChatGPT' : 'Gemini';
     try {
       try {
         await navigator.clipboard.writeText(promptText);
       } catch {
-        // 剪贴板作为兜底，不阻塞桥接发送
+        // 忽略剪贴板权限异常
       }
-      await queueGeminiPrompt({
+      await queueWebPrompt({
+        target,
         dateLabel,
         prompt: promptText,
-        autoSubmit: autoSubmitGemini,
+        autoSubmit: autoSubmitWeb,
         openBrowser: true,
       });
-      await refreshBridgeInfo();
-      onNotify('已推入桥接队列、复制到剪贴板并打开网页端 Gemini（已装插件将自动填入，未装可直接 Ctrl+V）');
+      await refreshBridgeAndProviders();
+      onNotify(`已推送到网页端 ${label} 并复制到剪贴板（装了伴侣插件将自动填入）`);
     } catch (err) {
-      onNotify(`投递失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleImportGptJson = async () => {
-    try {
-      const imported = await importGptExportDialog();
-      if (imported === null) return;
-      onNotify(`已从 conversations.json 导入 ${imported} 条 ChatGPT 对话`);
-      await runScan();
-    } catch (err) {
-      onNotify(`导入失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleAddManualGpt = async () => {
-    if (!manualGptContent.trim()) {
-      onNotify('请粘贴从 ChatGPT 桌面端复制的对话或要点');
-      return;
-    }
-    try {
-      await addManualGptNote({
-        title: manualGptTitle.trim(),
-        projectName: manualGptProject.trim(),
-        date: endDate,
-        content: manualGptContent,
-      });
-      setManualGptTitle('');
-      setManualGptProject('');
-      setManualGptContent('');
-      setShowManualGpt(false);
-      onNotify('已将 ChatGPT 桌面端内容加入今日素材池');
-      await runScan();
-    } catch (err) {
-      onNotify(`添加失败：${err instanceof Error ? err.message : String(err)}`);
-    }
-  };
-
-  const handleDeleteGpt = async (sessionId: string) => {
-    try {
-      await deleteGptSession(sessionId);
-      onNotify('已移除该条 ChatGPT 素材');
-      await runScan();
-    } catch (err) {
-      onNotify(`移除失败：${err instanceof Error ? err.message : String(err)}`);
+      onNotify(`发送到网页端 ${label} 失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -406,7 +604,7 @@ export function DailyReportModal({
       return;
     }
     if (!reportDraft.trim()) {
-      onNotify('请先等待插件回传或粘贴 Gemini 生成的日报 Markdown');
+      onNotify('请先生成或粘贴日报 Markdown 内容');
       return;
     }
     setSavingReport(true);
@@ -428,7 +626,7 @@ export function DailyReportModal({
     try {
       await navigator.clipboard.writeText(bridgeInfo.token);
       setCopiedToken(true);
-      onNotify('已复制桥接配对 Token，请粘贴到浏览器扩展弹窗中');
+      onNotify('已复制桥接配对 Token');
       setTimeout(() => setCopiedToken(false), 1800);
     } catch {
       onNotify('复制失败，请手动选中复制');
@@ -447,13 +645,15 @@ export function DailyReportModal({
   const statCount = (source: ConversationSource) =>
     scanStats.find((s) => s.source === source)?.count ?? 0;
 
+  const selectedProviderMeta = providers.find((p) => p.id === genPrefs.provider);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-6xl h-[88vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden text-xs"
+        className="w-full max-w-6xl h-[90vh] rounded-2xl border shadow-2xl flex flex-col overflow-hidden text-xs"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
@@ -463,7 +663,7 @@ export function DailyReportModal({
       >
         {/* 顶栏 */}
         <div
-          className="px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+          className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
         >
           <div className="flex items-center gap-2">
@@ -476,12 +676,26 @@ export function DailyReportModal({
             <div>
               <div className="font-semibold text-sm leading-tight">AI 日报工作台</div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                自动拉取反重力 / Codex / ChatGPT 对话 · 本地脱敏 · 一键投递网页端 Gemini 按项目汇总
+                Antigravity / Codex / Claude 对话拉取 · 三端额度监测 · 一键本地直出日报并自动回填
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowQuotasBar((v) => !v)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: showQuotasBar ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+              }}
+              title="展开/收起 Antigravity、Codex、Claude 额度与用量面板"
+            >
+              <Gauge className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+              <span>额度概览</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowBridgePanel((v) => !v)}
@@ -490,15 +704,13 @@ export function DailyReportModal({
                 borderColor: 'var(--border-subtle)',
                 backgroundColor: showBridgePanel ? 'var(--accent-soft)' : 'var(--bg-canvas)',
               }}
-              title="配置 Chrome/Edge 伴侣扩展连接本地 ShowWorker"
+              title="配置网页端 Gemini / ChatGPT 伴侣扩展"
             >
               <Plug
                 className="w-3.5 h-3.5"
                 style={{ color: bridgeInfo?.running ? '#10b981' : 'var(--text-muted)' }}
               />
-              <span>
-                {bridgeInfo?.running ? `浏览器桥接 :${bridgeInfo.port}` : '浏览器桥接未就绪'}
-              </span>
+              <span>网页桥接</span>
             </button>
 
             <button
@@ -513,49 +725,75 @@ export function DailyReportModal({
           </div>
         </div>
 
+        {/* 三端额度 / 用量概览条 */}
+        {showQuotasBar && (
+          <div
+            className="px-4 py-2.5 border-b shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-code)' }}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium">
+                <Activity className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                <span>模型额度与近期用量（Antigravity / Codex / Claude）</span>
+                {quotas?.collectedAt && (
+                  <span className="font-normal text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    更新于 {quotas.collectedAt.slice(11, 19)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshQuotas()}
+                disabled={loadingQuotas}
+                className="flex items-center gap-1 text-[11px] cursor-pointer hover:opacity-80 disabled:opacity-50"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingQuotas ? 'animate-spin' : ''}`} />
+                <span>刷新额度</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {(quotas?.providers ?? []).map((p) => (
+                <QuotaProviderCard key={p.source} info={p} />
+              ))}
+              {!quotas && (
+                <div className="col-span-3 text-[11px] py-1" style={{ color: 'var(--text-muted)' }}>
+                  {loadingQuotas ? '正在读取本地额度与 Token 用量统计...' : '桌面端运行时自动读取本地额度信息。'}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* 伴侣扩展配对折叠面板 */}
         {showBridgePanel && (
           <div
-            className="px-4 py-3 border-b text-xs space-y-2 shrink-0"
+            className="px-4 py-2.5 border-b text-xs space-y-1.5 shrink-0"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-code)' }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-medium">
-                Chrome / Edge 伴侣扩展配对（一键自动填入 Gemini + 回传日报 + 同步同账号 ChatGPT 桌面端云端对话）
+                网页端伴侣扩展（可选：仅在使用「发到网页端 Gemini / GPT」时需要；本地直连生成无需安装插件）
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleOpenExtensionFolder()}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85"
-                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  <span>打开扩展文件夹</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void openWebUrl('https://chatgpt.com/')}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85"
-                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>打开 chatgpt.com 同步</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => void handleOpenExtensionFolder()}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>打开扩展文件夹</span>
+              </button>
             </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1.5">
-                <span style={{ color: 'var(--text-muted)' }}>监听地址：</span>
-                <code className="font-editor-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--bg-canvas)' }}>
-                  http://127.0.0.1:{bridgeInfo?.port ?? 27182}
-                </code>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <span style={{ color: 'var(--text-muted)' }}>配对 Token：</span>
-                <code className="font-editor-mono px-1.5 py-0.5 rounded" style={{ backgroundColor: 'var(--bg-canvas)' }}>
-                  {bridgeInfo?.token ? `${bridgeInfo.token.slice(0, 8)}••••••••${bridgeInfo.token.slice(-6)}` : '仅桌面端可用'}
+            <div className="flex flex-wrap items-center gap-3 text-[11px]">
+              <span>
+                端口：<code className="font-editor-mono">127.0.0.1:{bridgeInfo?.port ?? 27182}</code>
+              </span>
+              <span className="flex items-center gap-1.5">
+                Token：
+                <code className="font-editor-mono">
+                  {bridgeInfo?.token ? `${bridgeInfo.token.slice(0, 8)}••••••${bridgeInfo.token.slice(-6)}` : '仅桌面端'}
                 </code>
                 <button
                   type="button"
@@ -565,25 +803,16 @@ export function DailyReportModal({
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
                 >
                   {copiedToken ? <Check className="w-3 h-3 text-emerald-500" /> : <ClipboardCopy className="w-3 h-3" />}
-                  <span>{copiedToken ? '已复制' : '复制 Token'}</span>
+                  <span>{copiedToken ? '已复制' : '复制'}</span>
                 </button>
-              </div>
-              {bridgeInfo?.lastGptSyncAt && (
-                <span style={{ color: 'var(--text-muted)' }}>
-                  上次 GPT 同步：{bridgeInfo.lastGptSyncAt}
-                </span>
-              )}
-            </div>
-
-            <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              安装方式：在 Chrome/Edge 打开 <code>chrome://extensions</code> 或 <code>edge://extensions</code> → 开启「开发者模式」→ 点「加载已解压的扩展程序」选择上述扩展文件夹 → 点扩展图标填入上方 Token 保存即可。未安装扩展时仍可使用「一键复制 + 打开 Gemini」兜底流程。
+              </span>
             </div>
           </div>
         )}
 
-        {/* 过滤工具条 */}
+        {/* 日期与数据源过滤工具条 */}
         <div
-          className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+          className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
         >
           <div className="flex flex-wrap items-center gap-1.5">
@@ -645,15 +874,16 @@ export function DailyReportModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {(['antigravity', 'codex', 'chatgpt'] as ConversationSource[]).map((src) => {
+            {PRIMARY_SOURCES.map((src) => {
+              const key = src as 'antigravity' | 'codex' | 'claude';
               const badge = sourceBadgeStyle(src);
-              const active = enabledSources[src];
+              const active = enabledSources[key];
               return (
                 <button
                   key={src}
                   type="button"
                   onClick={() =>
-                    setEnabledSources((prev) => ({ ...prev, [src]: !prev[src] }))
+                    setEnabledSources((prev) => ({ ...prev, [key]: !prev[key] }))
                   }
                   className="px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer flex items-center gap-1.5"
                   style={
@@ -689,13 +919,13 @@ export function DailyReportModal({
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div
-              className="px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-1.5 shrink-0"
+              className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
             >
+              <span className="font-semibold">
+                对话素材（已选 {selectedIds.size}/{conversations.length}）
+              </span>
               <div className="flex items-center gap-2">
-                <span className="font-semibold">
-                  对话素材（已选 {selectedIds.size}/{conversations.length}）
-                </span>
                 <button
                   type="button"
                   onClick={() => setSelectedIds(new Set(conversations.map((c) => c.id)))}
@@ -713,108 +943,8 @@ export function DailyReportModal({
                   清空
                 </button>
               </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowManualGpt((v) => !v)}
-                  className="flex items-center gap-1 px-2 py-1 rounded border cursor-pointer hover:opacity-85 text-[11px]"
-                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                  title="把从 ChatGPT Windows 桌面端复制的对话粘贴加入今日素材"
-                >
-                  <ClipboardPaste className="w-3 h-3" />
-                  <span>粘贴桌面 GPT</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleImportGptJson()}
-                  className="flex items-center gap-1 px-2 py-1 rounded border cursor-pointer hover:opacity-85 text-[11px]"
-                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                  title="导入 ChatGPT 官方导出的 conversations.json"
-                >
-                  <FileJson className="w-3 h-3" />
-                  <span>导入 JSON</span>
-                </button>
-              </div>
             </div>
 
-            {/* 快捷粘贴 ChatGPT 桌面端对话表单 */}
-            {showManualGpt && (
-              <div
-                className="p-3 border-b space-y-2 shrink-0"
-                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-code)' }}
-              >
-                <div className="font-medium flex items-center justify-between">
-                  <span>快速添加 ChatGPT 桌面端对话/摘录（归入 {endDate}）</span>
-                  <button
-                    type="button"
-                    onClick={() => setShowManualGpt(false)}
-                    className="cursor-pointer"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    ✕
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={manualGptProject}
-                    onChange={(e) => setManualGptProject(e.target.value)}
-                    placeholder="归属项目名（可选，自动识别）"
-                    className="px-2 py-1 rounded border text-xs"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  />
-                  <input
-                    type="text"
-                    value={manualGptTitle}
-                    onChange={(e) => setManualGptTitle(e.target.value)}
-                    placeholder="主题标题（可选）"
-                    className="px-2 py-1 rounded border text-xs"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                    }}
-                  />
-                </div>
-                <textarea
-                  rows={3}
-                  value={manualGptContent}
-                  onChange={(e) => setManualGptContent(e.target.value)}
-                  placeholder="把从 ChatGPT 桌面端复制的对话内容或要点粘贴到这里..."
-                  className="w-full p-2 rounded border text-xs resize-none"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    borderColor: 'var(--border-subtle)',
-                  }}
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void openWebUrl('https://chatgpt.com/')}
-                    className="px-2.5 py-1 rounded border cursor-pointer text-[11px]"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    或去 chatgpt.com 一键同步
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleAddManualGpt()}
-                    className="px-3 py-1 rounded font-medium cursor-pointer text-[11px]"
-                    style={{
-                      backgroundColor: 'var(--accent-primary)',
-                      color: 'var(--accent-fg)',
-                    }}
-                  >
-                    加入素材池
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* 会话列表主体 */}
             <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-3">
               {groupedProjects.length === 0 ? (
                 <div
@@ -824,9 +954,7 @@ export function DailyReportModal({
                   <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
                     所选日期（{dateLabel}）暂未扫描到对话记录
                   </p>
-                  <p className="leading-relaxed">
-                    可尝试切换「昨天 / 近 7 天」，或点击上方「粘贴桌面 GPT」/「浏览器桥接」从同账号 chatgpt.com 同步桌面端对话。
-                  </p>
+                  <p>可切换「昨天 / 近 7 天」查看历史会话。</p>
                   {scanStats
                     .filter((s) => s.note)
                     .map((s) => (
@@ -874,10 +1002,10 @@ export function DailyReportModal({
                           return (
                             <div
                               key={conv.id}
-                              className="p-2.5 flex items-start gap-2 hover:opacity-95"
+                              className="p-2.5 flex items-start gap-2"
                               style={{
                                 backgroundColor: checked ? 'var(--bg-canvas)' : 'transparent',
-                                opacity: checked ? 1 : 0.65,
+                                opacity: checked ? 1 : 0.6,
                               }}
                             >
                               <input
@@ -899,31 +1027,18 @@ export function DailyReportModal({
                                     <span className="font-medium truncate">{conv.title}</span>
                                   </div>
 
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingProjectConvId(conv.id);
-                                        setEditingProjectValue(conv.projectName);
-                                      }}
-                                      className="p-1 rounded hover:opacity-80 cursor-pointer"
-                                      style={{ color: 'var(--text-muted)' }}
-                                      title="修改归属项目名称"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                    </button>
-                                    {conv.source === 'chatgpt' && (
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleDeleteGpt(conv.id)}
-                                        className="p-1 rounded hover:text-red-500 cursor-pointer"
-                                        style={{ color: 'var(--text-muted)' }}
-                                        title="从本地缓存移除"
-                                      >
-                                        <Trash2 className="w-3 h-3" />
-                                      </button>
-                                    )}
-                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingProjectConvId(conv.id);
+                                      setEditingProjectValue(conv.projectName);
+                                    }}
+                                    className="p-1 rounded hover:opacity-80 cursor-pointer shrink-0"
+                                    style={{ color: 'var(--text-muted)' }}
+                                    title="修改归属项目名称"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
                                 </div>
 
                                 {isEditing && (
@@ -987,11 +1102,11 @@ export function DailyReportModal({
             </div>
           </section>
 
-          {/* 右侧：脱敏配置、Prompt 预览与 Gemini 回填 */}
+          {/* 右侧：极简一键生成 + 脱敏预览 + 日报结果 */}
           <section className="lg:col-span-7 flex flex-col min-h-0">
-            {/* 模板与脱敏控制区 */}
+            {/* 顶部模板与 Tab 栏 */}
             <div
-              className="px-4 py-2.5 border-b space-y-2 shrink-0"
+              className="px-4 py-2 border-b space-y-2 shrink-0"
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -999,35 +1114,38 @@ export function DailyReportModal({
                   <select
                     value={templateId}
                     onChange={(e) => setTemplateId(e.target.value as DailyTemplateId)}
-                    aria-label="日报模板"
+                    aria-label="日报风格模板"
                     className="px-2 py-1 rounded-md border text-xs cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
                     }}
                   >
-                    <option value="project_bullets">按项目分点日报（推荐）</option>
-                    <option value="concise_standup">精简站会汇报版</option>
-                    <option value="weekly_review">按项目周期周报版</option>
+                    <option value="project_compact">极简项目日报·无明日计划（推荐）</option>
+                    <option value="project_detailed">精简项目日报·含排查根因</option>
+                    <option value="weekly_review">按项目周期周报</option>
                   </select>
 
                   <select
                     value={maxChars}
                     onChange={(e) => setMaxChars(Number(e.target.value))}
-                    aria-label="Prompt 字数预算"
+                    aria-label="素材字数预算"
                     className="px-2 py-1 rounded-md border text-xs cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
                     }}
                   >
-                    <option value={8000}>素材预算：8,000 字</option>
-                    <option value={16000}>素材预算：16,000 字</option>
-                    <option value={28000}>素材预算：28,000 字</option>
+                    <option value={8000}>素材预算 8K</option>
+                    <option value={16000}>素材预算 16K</option>
+                    <option value={28000}>素材预算 28K</option>
                   </select>
                 </div>
 
-                <div className="flex items-center gap-1 rounded-lg p-0.5 border" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}>
+                <div
+                  className="flex items-center gap-1 rounded-lg p-0.5 border"
+                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                >
                   <button
                     type="button"
                     onClick={() => setRightTab('prompt')}
@@ -1038,7 +1156,7 @@ export function DailyReportModal({
                         : { color: 'var(--text-muted)' }
                     }
                   >
-                    1. 脱敏素材预览
+                    1. 素材与脱敏
                   </button>
                   <button
                     type="button"
@@ -1050,8 +1168,8 @@ export function DailyReportModal({
                         : { color: 'var(--text-muted)' }
                     }
                   >
-                    <span>2. Gemini 日报回填</span>
-                    {incomingReport && (
+                    <span>2. 生成结果</span>
+                    {reportDraft.trim().length > 0 && (
                       <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
                     )}
                   </button>
@@ -1068,7 +1186,7 @@ export function DailyReportModal({
                       className="accent-blue-600"
                     />
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                    <span>本地隐私脱敏</span>
+                    <span>隐私脱敏</span>
                   </label>
 
                   {redaction.enabled && (
@@ -1112,7 +1230,7 @@ export function DailyReportModal({
                           updateRedaction({ customKeywords: words });
                         }}
                         placeholder="自定义屏蔽词（逗号分隔）"
-                        className="px-2 py-0.5 rounded border text-[11px] flex-1 min-w-[140px]"
+                        className="px-2 py-0.5 rounded border text-[11px] flex-1 min-w-[130px]"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border-subtle)',
@@ -1126,25 +1244,19 @@ export function DailyReportModal({
 
             {rightTab === 'prompt' ? (
               <>
-                <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+                <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
                   <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
                     <span>
-                      共 <strong>{promptResult?.projectCount ?? 0}</strong> 个项目 ·{' '}
-                      <strong>{promptResult?.conversationCount ?? 0}</strong> 条会话 · 约{' '}
+                      <strong>{promptResult?.projectCount ?? 0}</strong> 个项目 ·{' '}
+                      <strong>{promptResult?.conversationCount ?? 0}</strong> 条会话 ·{' '}
                       <strong className="font-editor-mono">{promptText.length}</strong> 字
                     </span>
-                    {promptResult?.truncated && (
-                      <span className="text-amber-600">（已按字数预算自动压缩长日志）</span>
-                    )}
-                    {buildingPrompt && <span>更新预览中...</span>}
+                    {buildingPrompt && <span>更新中...</span>}
                   </div>
-
                   {promptResult && promptResult.totalRedactions > 0 && (
                     <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 font-medium">
-                      已脱敏 {promptResult.totalRedactions} 处：
-                      {promptResult.redactionBreakdown
-                        .map((b) => `${b.category} ${b.count}`)
-                        .join(' · ')}
+                      已脱敏 {promptResult.totalRedactions} 处（
+                      {promptResult.redactionBreakdown.map((b) => `${b.category} ${b.count}`).join(' · ')}）
                     </span>
                   )}
                 </div>
@@ -1154,8 +1266,8 @@ export function DailyReportModal({
                     type="text"
                     value={customInstruction}
                     onChange={(e) => setCustomInstruction(e.target.value)}
-                    placeholder="可选补充要求（例如：突出今天发版的版本号和性能指标，控制在 400 字内）"
-                    className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                    placeholder="可选补充要求（例如：只保留公司项目，控制在 300 字内）"
+                    className="w-full px-2.5 py-1 rounded-lg border text-xs"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
@@ -1163,7 +1275,7 @@ export function DailyReportModal({
                   />
                 </div>
 
-                <div className="flex-1 min-h-0 px-4 pb-3">
+                <div className="flex-1 min-h-0 px-4 pb-2.5">
                   <textarea
                     value={promptText}
                     onChange={(e) => setPromptText(e.target.value)}
@@ -1173,49 +1285,212 @@ export function DailyReportModal({
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--text-primary)',
                     }}
-                    placeholder="脱敏后的日报 Prompt 将显示在这里，发送前可任意手工调整..."
+                    placeholder="脱敏后的日报 Prompt 将显示在这里..."
                   />
                 </div>
 
+                {/* 底部一键本地直连 + 网页端双通道操作区 */}
                 <div
-                  className="px-4 py-3 border-t flex flex-wrap items-center justify-between gap-2 shrink-0"
+                  className="px-4 py-2.5 border-t space-y-2 shrink-0"
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
                 >
-                  <label className="flex items-center gap-1.5 cursor-pointer text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    <input
-                      type="checkbox"
-                      checked={autoSubmitGemini}
-                      onChange={(e) => setAutoSubmitGemini(e.target.checked)}
-                      className="accent-blue-600 cursor-pointer"
-                    />
-                    <span>伴侣扩展填入 Gemini 后自动点击发送</span>
-                  </label>
+                  {/* 本地一键直连引擎栏 */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={genPrefs.provider}
+                        onChange={(e) =>
+                          updateGenPrefs({ provider: e.target.value as DirectGeneratorProviderId })
+                        }
+                        aria-label="选择一键直连生成引擎"
+                        className="px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
+                        {(providers.length > 0
+                          ? providers
+                          : [
+                              { id: 'codex_cli', label: '本地 Codex (GPT)', available: true, detail: '' },
+                              { id: 'claude_cli', label: '本地 Claude Code', available: true, detail: '' },
+                              { id: 'gemini_cli', label: '本地 Gemini CLI', available: false, detail: '' },
+                              { id: 'openai_api', label: '本地网关 / OpenAI API', available: true, detail: '' },
+                              { id: 'gemini_api', label: 'Gemini 官方 API', available: true, detail: '' },
+                            ]
+                        ).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                            {!p.available ? '（未安装）' : ''}
+                          </option>
+                        ))}
+                      </select>
 
-                  <div className="flex items-center gap-2">
+                      {(genPrefs.provider === 'codex_cli' ||
+                        genPrefs.provider === 'claude_cli' ||
+                        genPrefs.provider === 'gemini_cli') && (
+                        <input
+                          type="text"
+                          value={genPrefs.cliModel}
+                          onChange={(e) => updateGenPrefs({ cliModel: e.target.value })}
+                          placeholder="指定模型（可留空）"
+                          title="可选：覆盖 CLI 默认模型名（例如 sonnet / gpt-5.4 / gemini-2.5-flash）"
+                          className="w-32 px-2 py-1 rounded-lg border text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        />
+                      )}
+
+                      <label
+                        className="flex items-center gap-1 cursor-pointer text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="勾选后，一键生成完毕会直接保存为今日日报并在编辑器中打开"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={genPrefs.autoSaveAfterGenerate}
+                          onChange={(e) =>
+                            updateGenPrefs({ autoSaveAfterGenerate: e.target.checked })
+                          }
+                          className="accent-blue-600 cursor-pointer"
+                        />
+                        <span>生成后直接保存打开</span>
+                      </label>
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => void handleCopyPrompt()}
-                      disabled={!promptText.trim()}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
-                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                    >
-                      <ClipboardCopy className="w-3.5 h-3.5" />
-                      <span>仅复制 Prompt</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleSendToGemini()}
-                      disabled={selectedConversations.length === 0 || !promptText.trim()}
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 disabled:opacity-40"
+                      onClick={() => void handleDirectGenerate()}
+                      disabled={
+                        generatingDirect ||
+                        selectedConversations.length === 0 ||
+                        !promptText.trim() ||
+                        (selectedProviderMeta && !selectedProviderMeta.available)
+                      }
+                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
                       style={{
                         backgroundColor: 'var(--accent-primary)',
                         color: 'var(--accent-fg)',
                       }}
                     >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>一键发送给网页端 Gemini</span>
+                      {generatingDirect ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>正在静默生成日报...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="w-3.5 h-3.5" />
+                          <span>一键生成并自动回填</span>
+                        </>
+                      )}
                     </button>
+                  </div>
+
+                  {/* 当选中 API / 本地网关时展开紧凑参数栏 */}
+                  {genPrefs.provider === 'openai_api' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-0.5">
+                      <input
+                        type="text"
+                        value={genPrefs.openaiBaseUrl}
+                        onChange={(e) => updateGenPrefs({ openaiBaseUrl: e.target.value })}
+                        placeholder="Base URL，如 http://127.0.0.1:8788/v1"
+                        className="px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      />
+                      <input
+                        type="password"
+                        value={genPrefs.openaiApiKey}
+                        onChange={(e) => updateGenPrefs({ openaiApiKey: e.target.value })}
+                        placeholder="API Key（本地无鉴权可留空）"
+                        className="px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      />
+                      <input
+                        type="text"
+                        value={genPrefs.openaiModel}
+                        onChange={(e) => updateGenPrefs({ openaiModel: e.target.value })}
+                        placeholder="模型名，如 deepseek-v4.1-flash"
+                        className="px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      />
+                    </div>
+                  )}
+
+                  {genPrefs.provider === 'gemini_api' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-0.5">
+                      <input
+                        type="password"
+                        value={genPrefs.geminiApiKey}
+                        onChange={(e) => updateGenPrefs({ geminiApiKey: e.target.value })}
+                        placeholder="填入 Google AI Studio Gemini API Key"
+                        className="px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      />
+                      <input
+                        type="text"
+                        value={genPrefs.geminiModel}
+                        onChange={(e) => updateGenPrefs({ geminiModel: e.target.value })}
+                        placeholder="模型名，如 gemini-2.5-flash"
+                        className="px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                      />
+                    </div>
+                  )}
+
+                  {selectedProviderMeta && !selectedProviderMeta.available && (
+                    <div className="text-[11px] text-amber-600">{selectedProviderMeta.detail}</div>
+                  )}
+
+                  {/* 网页端备用通道：一键发到网页端 Gemini / GPT */}
+                  <div
+                    className="pt-1.5 border-t flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <label className="flex items-center gap-1 cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                      <input
+                        type="checkbox"
+                        checked={autoSubmitWeb}
+                        onChange={(e) => setAutoSubmitWeb(e.target.checked)}
+                        className="accent-blue-600 cursor-pointer"
+                      />
+                      <span>网页端伴侣插件填入后自动发送</span>
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyPrompt()}
+                        disabled={!promptText.trim()}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                      >
+                        <ClipboardCopy className="w-3 h-3" />
+                        <span>复制</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSendToWeb('chatgpt')}
+                        disabled={selectedConversations.length === 0 || !promptText.trim()}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                        style={{ borderColor: '#10a37f', color: '#0f9d76', backgroundColor: 'rgba(16, 163, 127, 0.08)' }}
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>发到网页端 GPT</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSendToWeb('gemini')}
+                        disabled={selectedConversations.length === 0 || !promptText.trim()}
+                        className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                        style={{ borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)', backgroundColor: 'var(--accent-soft)' }}
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>发到网页端 Gemini</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </>
@@ -1223,9 +1498,9 @@ export function DailyReportModal({
               <>
                 <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
                   <span style={{ color: 'var(--text-muted)' }}>
-                    {incomingReport
-                      ? `已收到浏览器扩展从 Gemini 回传的日报（${incomingReport.receivedAt}），核对后一键保存即可。`
-                      : '在 Gemini 网页端点击右下角「回传最新日报到 ShowWorker」会自动填充此处，也可以手动粘贴。'}
+                    {lastGenerateMeta
+                      ? `来源：${lastGenerateMeta} · 共 ${reportDraft.length} 字`
+                      : '点击「一键生成并自动回填」或网页插件回传后，日报将自动出现在这里。'}
                   </span>
                   <button
                     type="button"
@@ -1248,7 +1523,7 @@ export function DailyReportModal({
                       borderColor: 'var(--border-subtle)',
                       color: 'var(--text-primary)',
                     }}
-                    placeholder={`# 工作日报（${dateLabel}）\n\n## 项目名称\n- **今日完成**：...\n- **明日计划**：...`}
+                    placeholder={`# 工作日报（${dateLabel}）\n\n## 项目名称\n- 完成核心功能开发与验证。`}
                   />
                 </div>
 
@@ -1260,19 +1535,31 @@ export function DailyReportModal({
                     保存位置：daily/{dateLabel}-日报.md
                   </span>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveReport()}
-                    disabled={savingReport || !reportDraft.trim()}
-                    className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--accent-primary)',
-                      color: 'var(--accent-fg)',
-                    }}
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>{savingReport ? '保存中...' : '保存为今日日报并打开'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleDirectGenerate()}
+                      disabled={generatingDirect || selectedConversations.length === 0}
+                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${generatingDirect ? 'animate-spin' : ''}`} />
+                      <span>重新生成</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveReport()}
+                      disabled={savingReport || !reportDraft.trim()}
+                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--accent-primary)',
+                        color: 'var(--accent-fg)',
+                      }}
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>{savingReport ? '保存中...' : '保存为今日日报并打开'}</span>
+                    </button>
+                  </div>
                 </div>
               </>
             )}

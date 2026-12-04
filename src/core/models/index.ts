@@ -189,8 +189,60 @@ export interface LocalMachineState {
   recentItems: RecentItem[];
 }
 
-export type ConversationSource = 'antigravity' | 'codex' | 'chatgpt';
-export type DailyTemplateId = 'project_bullets' | 'concise_standup' | 'weekly_review';
+export type ConversationSource = 'antigravity' | 'codex' | 'claude' | 'chatgpt';
+export type DailyTemplateId = 'project_compact' | 'project_detailed' | 'weekly_review';
+export type DirectGeneratorProviderId =
+  | 'codex_cli'
+  | 'claude_cli'
+  | 'gemini_cli'
+  | 'openai_api'
+  | 'gemini_api';
+
+export interface QuotaWindow {
+  label: string;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt?: string | null;
+}
+
+export interface ModelUsageStat {
+  model: string;
+  totalTokens: number;
+  calls: number;
+}
+
+export interface ProviderQuotaInfo {
+  source: ConversationSource;
+  displayName: string;
+  available: boolean;
+  cliReady: boolean;
+  planLabel?: string | null;
+  windows: QuotaWindow[];
+  todayTokens: number;
+  weekTokens: number;
+  todayCalls: number;
+  topModels: ModelUsageStat[];
+  updatedAt?: string | null;
+  note?: string | null;
+}
+
+export interface AllQuotasSummary {
+  collectedAt: string;
+  providers: ProviderQuotaInfo[];
+}
+
+export interface DetectedGeneratorProvider {
+  id: DirectGeneratorProviderId | string;
+  label: string;
+  available: boolean;
+  detail: string;
+}
+
+export interface DirectGenerateResult {
+  provider: string;
+  markdown: string;
+  elapsedMs: number;
+}
 
 export interface DailyTurn {
   role: 'user' | 'assistant' | string;

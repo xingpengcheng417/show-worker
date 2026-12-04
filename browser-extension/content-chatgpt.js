@@ -2,6 +2,8 @@
   if (window.__showWorkerGptInjected) return;
   window.__showWorkerGptInjected = true;
 
+  let lastConsumedPromptId = '';
+  let lastKnownDateLabel = '';
   let collapsed = false;
 
   const host = document.createElement('div');
@@ -23,7 +25,7 @@
         border-radius: 14px;
         box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
         padding: 10px 12px;
-        width: 270px;
+        width: 274px;
         backdrop-filter: blur(8px);
       }
       .top {
@@ -105,15 +107,15 @@
       <div class="top">
         <div class="title">
           <span class="badge">G</span>
-          <span>ShowWorker · GPT 同步</span>
+          <span>ShowWorker · ChatGPT 日报助手</span>
         </div>
         <button id="swToggle" class="toggle" type="button">收起</button>
       </div>
       <div id="swBody" class="body">
-        <div id="swStatus" class="status">桌面端与网页端同账号云端同步，点击可将近两天对话推送到 ShowWorker。</div>
+        <div id="swStatus" class="status">已就绪，自动监听 ShowWorker 发送给 ChatGPT 的日报素材...</div>
         <div class="actions">
-          <button id="swSyncRecentBtn" class="action primary" type="button">同步近 2 天全部对话</button>
-          <button id="swSyncCurrentBtn" class="action" type="button">仅同步当前打开的对话</button>
+          <button id="swFillBtn" class="action" type="button">拉取并填入日报素材</button>
+          <button id="swSendBackBtn" class="action primary" type="button">回传最新日报到 ShowWorker</button>
         </div>
       </div>
     </div>
@@ -122,8 +124,8 @@
   const statusEl = shadow.getElementById('swStatus');
   const bodyEl = shadow.getElementById('swBody');
   const toggleBtn = shadow.getElementById('swToggle');
-  const syncRecentBtn = shadow.getElementById('swSyncRecentBtn');
-  const syncCurrentBtn = shadow.getElementById('swSyncCurrentBtn');
+  const fillBtn = shadow.getElementById('swFillBtn');
+  const sendBackBtn = shadow.getElementById('swSendBackBtn');
 
   function setStatus(text) {
     statusEl.textContent = text;
@@ -135,162 +137,241 @@
     toggleBtn.textContent = collapsed ? '展开' : '收起';
   });
 
-  function extractCurrentDomConversation() {
-    const nodes = Array.from(document.querySelectorAll('[data-message-author-role]'));
-    const turns = [];
-    const nowIso = new Date().toISOString();
-    for (const el of nodes) {
-      const role = el.getAttribute('data-message-author-role');
-      if (role !== 'user' && role !== 'assistant') continue;
-      const text = (el.innerText || el.textContent || '').trim();
-      if (!text) continue;
-      turns.push({ role, text, timestamp: nowIso });
-    }
-    if (turns.length === 0) return null;
-
-    const pathMatch = window.location.pathname.match(/\/c\/([^/?#]+)/);
-    const id = pathMatch ? pathMatch[1] : `dom-${Date.now()}`;
-    const title = (document.title || 'ChatGPT 对话').replace(/\s*[-|]\s*ChatGPT\s*$/i, '').trim() || 'ChatGPT 对话';
-    return {
-      id,
-      title,
-      updatedAt: nowIso,
-      turns,
-    };
-  }
-
-  function extractTurnsFromMapping(mapping, fallbackIso) {
-    if (!mapping || typeof mapping !== 'object') return [];
-    const list = [];
-    for (const node of Object.values(mapping)) {
-      const msg = node?.message;
-      if (!msg) continue;
-      const role = msg?.author?.role;
-      if (role !== 'user' && role !== 'assistant') continue;
-      const parts = Array.isArray(msg?.content?.parts) ? msg.content.parts : [];
-      const text = parts
-        .filter((p) => typeof p === 'string')
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .join('\n');
-      if (!text) continue;
-      const ct = Number(msg.create_time || 0);
-      const iso = ct > 0 ? new Date(ct * 1000).toISOString() : fallbackIso;
-      list.push({ ct, role, text, timestamp: iso });
-    }
-    list.sort((a, b) => a.ct - b.ct);
-    return list.map(({ role, text, timestamp }) => ({ role, text, timestamp }));
-  }
-
-  async function syncRecentViaSessionApi() {
-    setStatus('正在读取当前已登录账号的近 2 天对话...');
-    const sessionResp = await fetch('/api/auth/session', { credentials: 'include' });
-    if (!sessionResp.ok) {
-      throw new Error('未检测到已登录的 ChatGPT 会话，请先完成登录');
-    }
-    const sessionData = await sessionResp.json();
-    const accessToken = sessionData?.accessToken;
-    if (!accessToken) {
-      throw new Error('无法获取当前页面会话令牌，请尝试点击「仅同步当前打开的对话」');
-    }
-
-    const headers = { Authorization: `Bearer ${accessToken}` };
-    const listResp = await fetch('/backend-api/conversations?offset=0&limit=30&order=updated', {
-      credentials: 'include',
-      headers,
-    });
-    if (!listResp.ok) {
-      throw new Error(`拉取对话列表失败 (HTTP ${listResp.status})`);
-    }
-    const listJson = await listResp.json();
-    const items = Array.isArray(listJson?.items) ? listJson.items : [];
-
-    const cutoffMs = Date.now() - 48 * 3600 * 1000;
-    const recentItems = items.filter((it) => {
-      const ts = it.update_time ? Date.parse(it.update_time) : 0;
-      return !Number.isNaN(ts) && ts >= cutoffMs;
-    });
-
-    if (recentItems.length === 0) {
-      setStatus('最近 48 小时内没有新的 ChatGPT 对话记录。');
-      return;
-    }
-
-    const conversations = [];
-    for (let i = 0; i < recentItems.length; i += 1) {
-      const meta = recentItems[i];
-      setStatus(`正在同步 (${i + 1}/${recentItems.length})：${meta.title || meta.id}`);
-      try {
-        const detailResp = await fetch(`/backend-api/conversation/${meta.id}`, {
-          credentials: 'include',
-          headers,
-        });
-        if (!detailResp.ok) continue;
-        const detail = await detailResp.json();
-        const fallbackIso = meta.update_time || new Date().toISOString();
-        const turns = extractTurnsFromMapping(detail?.mapping, fallbackIso);
-        if (turns.length === 0) continue;
-        conversations.push({
-          id: meta.id,
-          title: meta.title || detail?.title || 'ChatGPT 对话',
-          updatedAt: fallbackIso,
-          turns,
-        });
-      } catch {
-        // 跳过单条拉取异常
+  function findChatGptEditor() {
+    const selectors = [
+      '#prompt-textarea[contenteditable="true"]',
+      'div.ProseMirror[contenteditable="true"]',
+      'textarea#prompt-textarea',
+      'div[role="textbox"][contenteditable="true"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        return el;
       }
     }
-
-    if (conversations.length === 0) {
-      setStatus('未能解析到有效对话文本，可尝试打开具体对话后点「仅同步当前打开的对话」。');
-      return;
-    }
-
-    const pushRes = await chrome.runtime.sendMessage({
-      type: 'BRIDGE_PUSH_GPT',
-      conversations,
-    });
-    if (pushRes?.ok) {
-      setStatus(`✅ 已同步 ${conversations.length} 条 ChatGPT 对话到 ShowWorker！`);
-    } else {
-      setStatus(`同步失败：${pushRes?.error || '请检查 ShowWorker 连接与配对 Token'}`);
-    }
+    return null;
   }
 
-  syncRecentBtn.addEventListener('click', async () => {
-    try {
-      await syncRecentViaSessionApi();
-    } catch (err) {
-      const domConv = extractCurrentDomConversation();
-      if (domConv) {
-        const pushRes = await chrome.runtime.sendMessage({
-          type: 'BRIDGE_PUSH_GPT',
-          conversations: [domConv],
-        });
-        if (pushRes?.ok) {
-          setStatus(`批量接口受限，已自动降级同步当前对话「${domConv.title}」到 ShowWorker！`);
-          return;
+  function findChatGptSendButton() {
+    const selectors = [
+      'button[data-testid="send-button"]',
+      'button[aria-label*="Send"]',
+      'button[aria-label*="发送"]',
+    ];
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel);
+      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function fillPromptIntoChatGpt(promptText) {
+    const editor = findChatGptEditor();
+    if (!editor) return false;
+    editor.focus();
+
+    if (editor.tagName === 'TEXTAREA') {
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )?.set;
+      if (nativeSetter) {
+        nativeSetter.call(editor, promptText);
+      } else {
+        editor.value = promptText;
+      }
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+
+    // ProseMirror contenteditable
+    editor.innerHTML = '';
+    const lines = promptText.split('\n');
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
+      } else {
+        p.textContent = line;
+      }
+      editor.appendChild(p);
+    }
+    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  function htmlNodeToMarkdown(node) {
+    if (!node) return '';
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.textContent || '';
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return '';
+    }
+    const tag = node.tagName.toLowerCase();
+    if (['button', 'svg', 'style', 'script'].includes(tag)) {
+      return '';
+    }
+    const childrenMd = () =>
+      Array.from(node.childNodes)
+        .map((c) => htmlNodeToMarkdown(c))
+        .join('');
+
+    switch (tag) {
+      case 'h1':
+        return `\n# ${childrenMd().trim()}\n\n`;
+      case 'h2':
+        return `\n## ${childrenMd().trim()}\n\n`;
+      case 'h3':
+        return `\n### ${childrenMd().trim()}\n\n`;
+      case 'h4':
+        return `\n#### ${childrenMd().trim()}\n\n`;
+      case 'p':
+        return `${childrenMd().trim()}\n\n`;
+      case 'br':
+        return '\n';
+      case 'strong':
+      case 'b': {
+        const inner = childrenMd().trim();
+        return inner ? `**${inner}**` : '';
+      }
+      case 'em':
+      case 'i': {
+        const inner = childrenMd().trim();
+        return inner ? `*${inner}*` : '';
+      }
+      case 'code': {
+        if (node.parentElement && node.parentElement.tagName.toLowerCase() === 'pre') {
+          return node.textContent || '';
         }
+        return `\`${(node.textContent || '').trim()}\``;
       }
-      setStatus(`同步失败：${err?.message || String(err)}`);
+      case 'pre': {
+        const codeEl = node.querySelector('code');
+        const langMatch = (codeEl?.className || '').match(/language-([a-zA-Z0-9_-]+)/);
+        const lang = langMatch ? langMatch[1] : '';
+        const text = (codeEl ? codeEl.textContent : node.textContent) || '';
+        return `\n\`\`\`${lang}\n${text.trimEnd()}\n\`\`\`\n\n`;
+      }
+      case 'ul': {
+        const items = Array.from(node.children)
+          .filter((c) => c.tagName.toLowerCase() === 'li')
+          .map((li) => `- ${htmlNodeToMarkdown(li).trim().replace(/\n+/g, '\n  ')}`);
+        return `\n${items.join('\n')}\n\n`;
+      }
+      case 'ol': {
+        const items = Array.from(node.children)
+          .filter((c) => c.tagName.toLowerCase() === 'li')
+          .map((li, idx) => `${idx + 1}. ${htmlNodeToMarkdown(li).trim().replace(/\n+/g, '\n   ')}`);
+        return `\n${items.join('\n')}\n\n`;
+      }
+      case 'li':
+        return childrenMd();
+      case 'blockquote':
+        return `\n> ${childrenMd().trim().replace(/\n/g, '\n> ')}\n\n`;
+      case 'hr':
+        return '\n---\n\n';
+      default:
+        return childrenMd();
     }
+  }
+
+  function extractLatestChatGptMarkdown() {
+    const assistantNodes = Array.from(
+      document.querySelectorAll('[data-message-author-role="assistant"] .markdown, [data-message-author-role="assistant"]'),
+    ).filter((el) => (el.textContent || '').trim().length > 10);
+
+    if (assistantNodes.length === 0) {
+      return '';
+    }
+    const latest = assistantNodes[assistantNodes.length - 1];
+    const md = htmlNodeToMarkdown(latest)
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return md.length > 10 ? md : (latest.innerText || '').trim();
+  }
+
+  async function pollPendingPrompt(manual = false) {
+    if (!manual && document.hidden) return;
+    const res = await chrome.runtime.sendMessage({ type: 'BRIDGE_GET_PENDING_PROMPT' });
+    if (!res?.ok) {
+      if (manual) {
+        setStatus(res?.error || '未能连接 ShowWorker，请检查扩展弹窗中的端口与配对 Token');
+      }
+      return;
+    }
+
+    const pending = res.data?.pendingPrompt;
+    if (!pending || !pending.prompt) {
+      if (manual) {
+        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「发到网页端 GPT」。');
+      }
+      return;
+    }
+
+    if (!manual && pending.target && pending.target !== 'chatgpt') {
+      return;
+    }
+    if (!manual && pending.promptId === lastConsumedPromptId) {
+      return;
+    }
+
+    const ok = fillPromptIntoChatGpt(pending.prompt);
+    if (!ok) {
+      setStatus('检测到待投递素材，但未找到 ChatGPT 输入框，请进入聊天页后点「拉取并填入日报素材」。');
+      return;
+    }
+
+    lastConsumedPromptId = pending.promptId;
+    lastKnownDateLabel = pending.dateLabel || '';
+    await chrome.runtime.sendMessage({
+      type: 'BRIDGE_CONSUME_PROMPT',
+      promptId: pending.promptId,
+    });
+
+    if (pending.autoSubmit) {
+      setTimeout(() => {
+        const sendBtn = findChatGptSendButton();
+        if (sendBtn) {
+          sendBtn.click();
+          setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，生成完毕后点击下方按钮回传。`);
+        } else {
+          setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请点击发送，完成后点下方按钮回传。`);
+        }
+      }, 450);
+    } else {
+      setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+    }
+  }
+
+  fillBtn.addEventListener('click', () => {
+    void pollPendingPrompt(true);
   });
 
-  syncCurrentBtn.addEventListener('click', async () => {
-    const conv = extractCurrentDomConversation();
-    if (!conv) {
-      setStatus('当前页面未检测到对话消息，请先打开一条 ChatGPT 对话。');
+  sendBackBtn.addEventListener('click', async () => {
+    const md = extractLatestChatGptMarkdown();
+    if (!md) {
+      setStatus('未检测到 ChatGPT 回复内容，请等待日报生成完成后再点击回传。');
       return;
     }
-    setStatus(`正在同步当前对话「${conv.title}」...`);
+    setStatus('正在回传日报到 ShowWorker...');
     const res = await chrome.runtime.sendMessage({
-      type: 'BRIDGE_PUSH_GPT',
-      conversations: [conv],
+      type: 'BRIDGE_PUSH_REPORT',
+      markdown: md,
+      dateLabel: lastKnownDateLabel,
+      sourceUrl: window.location.href,
     });
     if (res?.ok) {
-      setStatus(`✅ 已同步当前对话（${conv.turns.length} 条消息）到 ShowWorker！`);
+      setStatus(`✅ 已回传到 ShowWorker（约 ${md.length} 字），切回应用即可保存打开！`);
     } else {
-      setStatus(`同步失败：${res?.error || '请检查 ShowWorker 连接与配对 Token'}`);
+      setStatus(`回传失败：${res?.error || '请检查 ShowWorker 连接状态'}`);
     }
   });
+
+  setTimeout(() => void pollPendingPrompt(false), 1200);
+  setInterval(() => void pollPendingPrompt(false), 3000);
 })();

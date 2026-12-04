@@ -318,8 +318,12 @@
     const pending = res.data?.pendingPrompt;
     if (!pending || !pending.prompt) {
       if (manual) {
-        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「一键发送给网页端 Gemini」。');
+        setStatus('当前没有待填入的日报素材，请先在 ShowWorker 中点击「发到网页端 Gemini」。');
       }
+      return;
+    }
+
+    if (!manual && pending.target && pending.target !== 'gemini') {
       return;
     }
 

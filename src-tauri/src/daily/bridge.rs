@@ -18,6 +18,7 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct PendingGeminiPrompt {
     pub prompt_id: String,
+    pub target: String,
     pub date_label: String,
     pub prompt: String,
     pub auto_submit: bool,

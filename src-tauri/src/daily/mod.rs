@@ -1,7 +1,10 @@
 pub mod antigravity;
 pub mod bridge;
+pub mod claude;
 pub mod codex;
+pub mod generator;
 pub mod gpt;
+pub mod quota;
 pub mod sanitizer;
 
 use chrono::{Local, NaiveDate};
@@ -13,14 +16,16 @@ use std::path::PathBuf;
 pub enum ConversationSource {
     Antigravity,
     Codex,
+    Claude,
     Chatgpt,
 }
 
 impl ConversationSource {
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::Antigravity => "反重力",
+            Self::Antigravity => "Antigravity",
             Self::Codex => "Codex",
+            Self::Claude => "Claude",
             Self::Chatgpt => "ChatGPT",
         }
     }
@@ -278,7 +283,17 @@ pub fn scan_all_sources(
         all.extend(items);
     }
 
-    if include(ConversationSource::Chatgpt) {
+    if include(ConversationSource::Claude) {
+        let (items, note) = claude::scan_default(start, end);
+        stats.push(SourceScanStat {
+            source: ConversationSource::Claude,
+            count: items.len(),
+            note,
+        });
+        all.extend(items);
+    }
+
+    if sources.contains(&ConversationSource::Chatgpt) {
         let (items, note) = gpt::scan_stored(gpt_store_path, start, end);
         stats.push(SourceScanStat {
             source: ConversationSource::Chatgpt,

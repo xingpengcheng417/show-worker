@@ -111,6 +111,9 @@ pub fn run() {
             commands::daily_delete_gpt_session,
             commands::daily_get_bridge_info,
             commands::daily_queue_gemini_prompt,
+            commands::daily_get_quotas,
+            commands::daily_detect_providers,
+            commands::daily_generate_report,
             commands::daily_save_report,
             commands::daily_open_extension_folder,
         ])

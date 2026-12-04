@@ -248,7 +248,7 @@ export function TitleBar({
             backgroundColor: 'var(--accent-soft)',
             color: 'var(--accent-primary)',
           }}
-          title="拉取本地反重力 / Codex / GPT 对话并生成日报"
+          title="拉取 Antigravity / Codex / Claude 对话、查看额度并一键生成日报"
         >
           <Sparkles className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">AI 日报</span>

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type {
+  AllQuotasSummary,
   ConversationSource,
   DailyBridgeInfo,
   DailyConversation,
@@ -8,6 +8,9 @@ import type {
   DailyRedactionConfig,
   DailyScanResult,
   DailyTemplateId,
+  DetectedGeneratorProvider,
+  DirectGenerateResult,
+  DirectGeneratorProviderId,
 } from '@/core/models';
 import { isTauriRuntime } from '@/services/platform';
 
@@ -49,6 +52,17 @@ export function getPresetDateRange(
 
 export function formatDateRangeLabel(startDate: string, endDate: string): string {
   return startDate === endDate ? startDate : `${startDate}_${endDate}`;
+}
+
+export function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(2)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${(tokens / 1_000).toFixed(1)}K`;
+  }
+  return String(Math.round(tokens));
 }
 
 export function groupConversationsByProject(
@@ -149,12 +163,41 @@ export async function buildDailyPrompt(params: {
   });
 }
 
+export async function getDailyQuotas(): Promise<AllQuotasSummary | null> {
+  if (!isTauriRuntime) return null;
+  return invoke<AllQuotasSummary>('daily_get_quotas');
+}
+
+export async function detectGeneratorProviders(): Promise<DetectedGeneratorProvider[]> {
+  if (!isTauriRuntime) return [];
+  return invoke<DetectedGeneratorProvider[]>('daily_detect_providers');
+}
+
+export async function generateDailyReportDirect(params: {
+  provider: DirectGeneratorProviderId;
+  prompt: string;
+  model?: string;
+  apiBaseUrl?: string;
+  apiKey?: string;
+}): Promise<DirectGenerateResult> {
+  return invoke<DirectGenerateResult>('daily_generate_report', {
+    payload: {
+      provider: params.provider,
+      prompt: params.prompt,
+      model: params.model?.trim() || null,
+      apiBaseUrl: params.apiBaseUrl?.trim() || null,
+      apiKey: params.apiKey?.trim() || null,
+    },
+  });
+}
+
 export async function getDailyBridgeInfo(): Promise<DailyBridgeInfo | null> {
   if (!isTauriRuntime) return null;
   return invoke<DailyBridgeInfo>('daily_get_bridge_info');
 }
 
-export async function queueGeminiPrompt(params: {
+export async function queueWebPrompt(params: {
+  target: 'gemini' | 'chatgpt';
   dateLabel: string;
   prompt: string;
   autoSubmit: boolean;
@@ -162,38 +205,12 @@ export async function queueGeminiPrompt(params: {
 }): Promise<void> {
   if (!isTauriRuntime) return;
   await invoke('daily_queue_gemini_prompt', {
+    target: params.target,
     dateLabel: params.dateLabel,
     prompt: params.prompt,
     autoSubmit: params.autoSubmit,
     openBrowser: params.openBrowser,
   });
-}
-
-export async function importGptExportDialog(): Promise<number | null> {
-  if (!isTauriRuntime) return null;
-  const selected = await openDialog({
-    directory: false,
-    multiple: false,
-    title: '选择 ChatGPT 导出的 conversations.json 文件',
-    filters: [{ name: 'ChatGPT Export JSON', extensions: ['json'] }],
-  });
-  if (!selected || Array.isArray(selected)) {
-    return null;
-  }
-  return invoke<number>('daily_import_gpt_json', { filePath: selected });
-}
-
-export async function addManualGptNote(params: {
-  title: string;
-  projectName: string;
-  date: string;
-  content: string;
-}): Promise<DailyConversation> {
-  return invoke<DailyConversation>('daily_add_manual_gpt', params);
-}
-
-export async function deleteGptSession(sessionId: string): Promise<boolean> {
-  return invoke<boolean>('daily_delete_gpt_session', { sessionId });
 }
 
 export async function saveDailyReport(
@@ -210,12 +227,4 @@ export async function saveDailyReport(
 
 export async function openExtensionFolder(): Promise<string> {
   return invoke<string>('daily_open_extension_folder');
-}
-
-export async function openWebUrl(url: string): Promise<void> {
-  if (!isTauriRuntime) {
-    window.open(url, '_blank', 'noopener,noreferrer');
-    return;
-  }
-  await invoke('open_external_url', { url });
 }

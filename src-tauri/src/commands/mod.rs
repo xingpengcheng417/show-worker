@@ -1,4 +1,8 @@
 use crate::daily::bridge::{DailyBridgeInfo, PendingGeminiPrompt};
+use crate::daily::generator::{
+    self, DetectedGeneratorProvider, DirectGeneratePayload, DirectGenerateResult,
+};
+use crate::daily::quota::{self, AllQuotasSummary};
 use crate::daily::{
     self, BuildDailyPromptPayload, ConversationSource, DailyConversation, DailyPromptResult,
     DailyScanResult,
@@ -424,14 +428,20 @@ pub fn daily_queue_gemini_prompt(
     prompt: String,
     auto_submit: bool,
     open_browser: bool,
+    target: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<PendingGeminiPrompt, String> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return Err("待发送的日报 Prompt 不能为空".to_string());
     }
+    let resolved_target = match target.as_deref().map(str::trim) {
+        Some("chatgpt") | Some("gpt") => "chatgpt".to_string(),
+        _ => "gemini".to_string(),
+    };
     let item = PendingGeminiPrompt {
         prompt_id: format!("prompt-{}", Local::now().timestamp_millis()),
+        target: resolved_target.clone(),
         date_label,
         prompt: trimmed.to_string(),
         auto_submit,
@@ -441,9 +451,33 @@ pub fn daily_queue_gemini_prompt(
         rt.pending_prompt = Some(item.clone());
     }
     if open_browser {
-        let _ = open_external_url("https://gemini.google.com/app".to_string());
+        let url = if resolved_target == "chatgpt" {
+            "https://chatgpt.com/"
+        } else {
+            "https://gemini.google.com/app"
+        };
+        let _ = open_external_url(url.to_string());
     }
     Ok(item)
+}
+
+#[tauri::command]
+pub async fn daily_get_quotas() -> Result<AllQuotasSummary, String> {
+    tauri::async_runtime::spawn_blocking(quota::collect_all_quotas)
+        .await
+        .map_err(|e| format!("统计额度信息失败: {e}"))
+}
+
+#[tauri::command]
+pub fn daily_detect_providers() -> Vec<DetectedGeneratorProvider> {
+    generator::detect_all_providers()
+}
+
+#[tauri::command]
+pub async fn daily_generate_report(
+    payload: DirectGeneratePayload,
+) -> Result<DirectGenerateResult, String> {
+    generator::generate_daily_report(payload).await
 }
 
 #[tauri::command]
