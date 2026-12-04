@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
+  ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   Gauge,
   Loader2,
@@ -31,6 +34,7 @@ import type {
   SourceScanStat,
 } from '@/core/models';
 import {
+  DEFAULT_EXCLUDED_PROJECTS,
   buildDailyPrompt,
   detectGeneratorProviders,
   formatDateRangeLabel,
@@ -40,6 +44,7 @@ import {
   getDailyQuotas,
   getPresetDateRange,
   groupConversationsByProject,
+  isNonWorkConversation,
   openExtensionFolder,
   openWebTargetFallback,
   queueWebPrompt,
@@ -51,6 +56,8 @@ import {
 const REDACTION_PREFS_KEY = 'showworker:daily-redaction:v1';
 const PROJECT_OVERRIDES_KEY = 'showworker:daily-project-overrides:v1';
 const GENERATOR_PREFS_KEY = 'showworker:daily-generator-prefs:v2';
+const EXCLUDED_PROJECTS_KEY = 'showworker:daily-excluded-projects:v1';
+const FILTER_NONWORK_KEY = 'showworker:daily-filter-nonwork:v1';
 
 type UnifiedGeneratorMode = 'web_gemini' | 'web_chatgpt' | DirectGeneratorProviderId;
 
@@ -123,6 +130,28 @@ function loadGeneratorPrefs(): GeneratorPrefs {
     return { ...DEFAULT_GENERATOR_PREFS, ...(JSON.parse(raw) as Partial<GeneratorPrefs>) };
   } catch {
     return DEFAULT_GENERATOR_PREFS;
+  }
+}
+
+function loadExcludedProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(EXCLUDED_PROJECTS_KEY);
+    if (!raw) return DEFAULT_EXCLUDED_PROJECTS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.map((v) => String(v).trim()).filter(Boolean)
+      : DEFAULT_EXCLUDED_PROJECTS;
+  } catch {
+    return DEFAULT_EXCLUDED_PROJECTS;
+  }
+}
+
+function loadFilterNonWorkTopics(): boolean {
+  try {
+    const raw = localStorage.getItem(FILTER_NONWORK_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
   }
 }
 
@@ -296,8 +325,23 @@ export function DailyReportModal({
   const [scanStats, setScanStats] = useState<SourceScanStat[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [projectOverrides, setProjectOverrides] = useState<Record<string, string>>(loadProjectOverrides);
+  const [excludedProjects, setExcludedProjects] = useState<string[]>(loadExcludedProjects);
+  const [filterNonWorkTopics, setFilterNonWorkTopics] = useState<boolean>(loadFilterNonWorkTopics);
+  const [showExcludedDrawer, setShowExcludedDrawer] = useState(false);
+  const [newExcludedInput, setNewExcludedInput] = useState('');
   const [editingProjectConvId, setEditingProjectConvId] = useState<string | null>(null);
   const [editingProjectValue, setEditingProjectValue] = useState('');
+
+  const filterStateRef = useRef({
+    projectOverrides,
+    excludedProjects,
+    filterNonWorkTopics,
+  });
+  filterStateRef.current = {
+    projectOverrides,
+    excludedProjects,
+    filterNonWorkTopics,
+  };
 
   const [templateId, setTemplateId] = useState<DailyTemplateId>('project_compact');
   const [maxChars, setMaxChars] = useState<number>(16000);
@@ -348,6 +392,131 @@ export function DailyReportModal({
     () => groupConversationsByProject(conversations, projectOverrides),
     [conversations, projectOverrides],
   );
+
+  const { workProjectGroups, excludedConversations } = useMemo(() => {
+    const workGroups: typeof groupedProjects = [];
+    const excluded: DailyConversation[] = [];
+
+    for (const group of groupedProjects) {
+      const workConvs: DailyConversation[] = [];
+      for (const conv of group.conversations) {
+        if (
+          isNonWorkConversation(
+            conv,
+            group.projectName,
+            excludedProjects,
+            filterNonWorkTopics,
+          )
+        ) {
+          excluded.push(conv);
+        } else {
+          workConvs.push(conv);
+        }
+      }
+      if (workConvs.length > 0) {
+        workGroups.push({
+          projectName: group.projectName,
+          conversations: workConvs,
+          totalTurns: workConvs.reduce((acc, c) => acc + c.turnCount, 0),
+          totalChars: workConvs.reduce((acc, c) => acc + c.charCount, 0),
+        });
+      }
+    }
+
+    return { workProjectGroups: workGroups, excludedConversations: excluded };
+  }, [groupedProjects, excludedProjects, filterNonWorkTopics]);
+
+  const workConversationIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const g of workProjectGroups) {
+      for (const c of g.conversations) {
+        ids.push(c.id);
+      }
+    }
+    return ids;
+  }, [workProjectGroups]);
+
+  const saveExcludedProjects = (next: string[]) => {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of next) {
+      const cleaned = raw.trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        deduped.push(cleaned);
+      }
+    }
+    setExcludedProjects(deduped);
+    localStorage.setItem(EXCLUDED_PROJECTS_KEY, JSON.stringify(deduped));
+  };
+
+  const excludeProjectPermanently = (projectName: string, convsInGroup: DailyConversation[]) => {
+    saveExcludedProjects([...excludedProjects, projectName]);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const c of convsInGroup) {
+        next.delete(c.id);
+      }
+      return next;
+    });
+    onNotify(`已将「${projectName}」设为非工作项目，今后将自动忽略（可在底部展开恢复）`);
+  };
+
+  const restoreExcludedProject = (projectName: string) => {
+    const targetLower = projectName.trim().toLowerCase();
+    const nextList = excludedProjects.filter((p) => p.trim().toLowerCase() !== targetLower);
+    saveExcludedProjects(nextList);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const conv of conversations) {
+        const eff = (projectOverrides[conv.id] ?? conv.projectName).trim() || '通用 / 未归类';
+        if (
+          eff.toLowerCase() === targetLower &&
+          !isNonWorkConversation(conv, eff, nextList, filterNonWorkTopics)
+        ) {
+          next.add(conv.id);
+        }
+      }
+      return next;
+    });
+    onNotify(`已恢复项目「${projectName}」参与日报汇总`);
+  };
+
+  const handleAddExcludedProject = () => {
+    const name = newExcludedInput.trim();
+    if (!name) return;
+    saveExcludedProjects([...excludedProjects, name]);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const conv of conversations) {
+        const eff = (projectOverrides[conv.id] ?? conv.projectName).trim() || '通用 / 未归类';
+        if (eff.toLowerCase() === name.toLowerCase()) {
+          next.delete(conv.id);
+        }
+      }
+      return next;
+    });
+    setNewExcludedInput('');
+  };
+
+  const toggleFilterNonWork = (enabled: boolean) => {
+    setFilterNonWorkTopics(enabled);
+    localStorage.setItem(FILTER_NONWORK_KEY, String(enabled));
+    if (enabled) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const conv of conversations) {
+          const eff = (projectOverrides[conv.id] ?? conv.projectName).trim() || '通用 / 未归类';
+          if (isNonWorkConversation(conv, eff, excludedProjects, true)) {
+            next.delete(conv.id);
+          }
+        }
+        return next;
+      });
+    }
+  };
 
   const selectedConversations = useMemo(() => {
     const list: DailyConversation[] = [];
@@ -406,7 +575,18 @@ export function DailyReportModal({
       const res = await scanDailyConversations(startDate, endDate, activeSourceList);
       setConversations(res.conversations);
       setScanStats(res.stats);
-      setSelectedIds(new Set(res.conversations.map((c) => c.id)));
+      const {
+        projectOverrides: curOverrides,
+        excludedProjects: curExcluded,
+        filterNonWorkTopics: curFilterPersonal,
+      } = filterStateRef.current;
+      const defaultSelected = res.conversations
+        .filter((c) => {
+          const eff = (curOverrides[c.id] ?? c.projectName).trim() || '通用 / 未归类';
+          return !isNonWorkConversation(c, eff, curExcluded, curFilterPersonal);
+        })
+        .map((c) => c.id);
+      setSelectedIds(new Set(defaultSelected));
     } catch (err) {
       onNotify(`扫描对话失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -1013,16 +1193,16 @@ export function DailyReportModal({
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
             >
               <span className="font-semibold">
-                对话素材（已选 {selectedIds.size}/{conversations.length}）
+                工作对话（已选 {selectedIds.size}/{workConversationIds.length}）
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedIds(new Set(conversations.map((c) => c.id)))}
+                  onClick={() => setSelectedIds(new Set(workConversationIds))}
                   className="underline cursor-pointer"
                   style={{ color: 'var(--accent-primary)' }}
                 >
-                  全选
+                  全选工作项
                 </button>
                 <button
                   type="button"
@@ -1036,15 +1216,21 @@ export function DailyReportModal({
             </div>
 
             <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-3">
-              {groupedProjects.length === 0 ? (
+              {workProjectGroups.length === 0 ? (
                 <div
                   className="rounded-xl border border-dashed p-5 text-center space-y-2"
                   style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
                 >
                   <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                    所选日期（{dateLabel}）暂未扫描到对话记录
+                    {conversations.length > 0
+                      ? `所选日期（${dateLabel}）的对话均已归类为非工作项`
+                      : `所选日期（${dateLabel}）暂未扫描到对话记录`}
                   </p>
-                  <p>可切换「昨天 / 近 7 天」查看历史会话。</p>
+                  <p>
+                    {conversations.length > 0
+                      ? '可展开下方「已排除非工作项」核对或恢复。'
+                      : '可切换「昨天 / 近 7 天」查看历史会话。'}
+                  </p>
                   {scanStats
                     .filter((s) => s.note)
                     .map((s) => (
@@ -1054,7 +1240,7 @@ export function DailyReportModal({
                     ))}
                 </div>
               ) : (
-                groupedProjects.map((group) => {
+                workProjectGroups.map((group) => {
                   const allGroupChecked = group.conversations.every((c) => selectedIds.has(c.id));
                   return (
                     <div
@@ -1078,9 +1264,27 @@ export function DailyReportModal({
                           />
                           <span className="truncate">{group.projectName}</span>
                         </label>
-                        <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                          {group.conversations.length} 会话 · {group.totalTurns} 轮
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            {group.conversations.length} 会话 · {group.totalTurns} 轮
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              excludeProjectPermanently(group.projectName, group.conversations)
+                            }
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer hover:opacity-85"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-muted)',
+                              backgroundColor: 'var(--bg-canvas)',
+                            }}
+                            title={`将「${group.projectName}」设为非工作项目，今后自动忽略`}
+                          >
+                            <EyeOff className="w-2.5 h-2.5" />
+                            <span>非工作</span>
+                          </button>
+                        </div>
                       </div>
 
                       <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -1189,6 +1393,140 @@ export function DailyReportModal({
                   );
                 })
               )}
+
+              {/* 已自动排除的非工作项目 / 个人杂项折叠管理区 */}
+              <div
+                className="rounded-xl border overflow-hidden"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-sidebar)',
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setShowExcludedDrawer((v) => !v)}
+                  className="w-full px-3 py-2 flex items-center justify-between gap-2 text-[11px] cursor-pointer hover:opacity-85"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    {showExcludedDrawer ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                    <EyeOff className="w-3 h-3" />
+                    <span>
+                      已自动排除的非工作项（{excludedConversations.length} 条 · {excludedProjects.length} 个屏蔽项目）
+                    </span>
+                  </span>
+                  <span className="underline">{showExcludedDrawer ? '收起' : '管理'}</span>
+                </button>
+
+                {showExcludedDrawer && (
+                  <div
+                    className="px-3 py-2.5 border-t space-y-2.5 text-[11px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-canvas)',
+                    }}
+                  >
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={filterNonWorkTopics}
+                        onChange={(e) => toggleFilterNonWork(e.target.checked)}
+                        className="accent-blue-600 cursor-pointer"
+                      />
+                      <span>自动过滤个人/工具类杂项（如模拟器、代理、客户端插件等）</span>
+                    </label>
+
+                    <div className="space-y-1.5">
+                      <div style={{ color: 'var(--text-muted)' }}>永久排除的非工作项目（点击 × 恢复）：</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {excludedProjects.map((proj) => (
+                          <span
+                            key={proj}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px]"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-sidebar)',
+                            }}
+                          >
+                            <span>{proj}</span>
+                            <button
+                              type="button"
+                              onClick={() => restoreExcludedProject(proj)}
+                              className="hover:text-red-500 cursor-pointer"
+                              title={`恢复「${proj}」`}
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <input
+                          type="text"
+                          value={newExcludedInput}
+                          onChange={(e) => setNewExcludedInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleAddExcludedProject();
+                          }}
+                          placeholder="输入非工作项目名回车添加..."
+                          className="flex-1 px-2 py-1 rounded border text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddExcludedProject}
+                          className="px-2 py-1 rounded border text-[11px] cursor-pointer hover:opacity-85"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          添加
+                        </button>
+                      </div>
+                    </div>
+
+                    {excludedConversations.length > 0 && (
+                      <div
+                        className="border-t pt-2 space-y-1.5"
+                        style={{ borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div style={{ color: 'var(--text-muted)' }}>
+                          本次已跳过（如需临时纳入可单独勾选）：
+                        </div>
+                        {excludedConversations.map((conv) => {
+                          const checked = selectedIds.has(conv.id);
+                          const badge = sourceBadgeStyle(conv.source);
+                          return (
+                            <label
+                              key={conv.id}
+                              className="flex items-center gap-2 py-0.5 cursor-pointer opacity-80 hover:opacity-100"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleConversation(conv.id)}
+                                className="accent-blue-600 cursor-pointer shrink-0"
+                              />
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                                style={{ backgroundColor: badge.bg, color: badge.color }}
+                              >
+                                {conv.projectName}
+                              </span>
+                              <span className="truncate">{conv.title}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </section>
 

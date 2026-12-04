@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { DailyConversation } from '@/core/models';
 import {
+  DEFAULT_EXCLUDED_PROJECTS,
   formatDateRangeLabel,
   formatTokenCount,
   getPresetDateRange,
   groupConversationsByProject,
+  isExcludedProjectName,
+  isNonWorkConversation,
 } from '@/services/daily/dailyService';
 
 const sampleConvs: DailyConversation[] = [
@@ -84,5 +87,30 @@ describe('AI 日报辅助逻辑', () => {
   it('未归类项目自动排在末尾', () => {
     const groups = groupConversationsByProject(sampleConvs);
     expect(groups[groups.length - 1].projectName).toBe('通用 / 未归类');
+  });
+
+  it('自动识别并排除非工作项目与个人杂项对话', () => {
+    expect(isExcludedProjectName('show-work', DEFAULT_EXCLUDED_PROJECTS)).toBe(true);
+    expect(isExcludedProjectName('workbuddy2api-hub', DEFAULT_EXCLUDED_PROJECTS)).toBe(true);
+    expect(isExcludedProjectName('HES2', DEFAULT_EXCLUDED_PROJECTS)).toBe(false);
+
+    expect(
+      isNonWorkConversation(sampleConvs[0], 'show-worker', DEFAULT_EXCLUDED_PROJECTS, true),
+    ).toBe(true);
+    expect(
+      isNonWorkConversation(sampleConvs[1], 'HES2', DEFAULT_EXCLUDED_PROJECTS, true),
+    ).toBe(false);
+
+    const personalConv: DailyConversation = {
+      ...sampleConvs[2],
+      title: '把 MuMu 模拟器代理弄好能上外网',
+      preview: 'Clash Verge 配置',
+    };
+    expect(
+      isNonWorkConversation(personalConv, '通用 / 未归类', DEFAULT_EXCLUDED_PROJECTS, true),
+    ).toBe(true);
+    expect(
+      isNonWorkConversation(personalConv, '通用 / 未归类', DEFAULT_EXCLUDED_PROJECTS, false),
+    ).toBe(false);
   });
 });

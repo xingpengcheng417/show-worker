@@ -236,19 +236,61 @@ pub fn infer_project_from_cwd(cwd: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let last = trimmed
-        .rsplit(['\\', '/'])
-        .next()
+    let parts: Vec<&str> = trimmed
+        .split(['\\', '/'])
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let lower = last.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "users" | "desktop" | "documents" | "home" | "workspace" | "project" | "projects"
-    ) {
+        .filter(|s| !s.is_empty() && !s.ends_with(':'))
+        .collect();
+    if parts.is_empty() {
         return None;
     }
-    Some(last.to_string())
+
+    let is_generic_leaf = |lower: &str| {
+        matches!(
+            lower,
+            "web"
+                | "backend"
+                | "frontend"
+                | "server"
+                | "client"
+                | "app"
+                | "src"
+                | "base"
+                | "api"
+                | "ui"
+                | "admin"
+                | "portal"
+        )
+    };
+    let is_root_container = |lower: &str| {
+        matches!(
+            lower,
+            "users"
+                | "desktop"
+                | "documents"
+                | "home"
+                | "workspace"
+                | "project"
+                | "projects"
+                | "repos"
+                | "code"
+                | "templates"
+                | "person"
+                | "chatgpt"
+        )
+    };
+
+    for seg in parts.iter().rev() {
+        let lower = seg.to_ascii_lowercase();
+        if is_generic_leaf(&lower) {
+            continue;
+        }
+        if is_root_container(&lower) {
+            return None;
+        }
+        return Some((*seg).to_string());
+    }
+    None
 }
 
 pub fn scan_all_sources(
@@ -311,4 +353,29 @@ pub fn scan_all_sources(
         conversations: all,
         stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_project_from_cwd;
+
+    #[test]
+    fn infer_project_from_cwd_merges_generic_subfolders() {
+        assert_eq!(
+            infer_project_from_cwd(r"D:\project\HES2\web").as_deref(),
+            Some("HES2")
+        );
+        assert_eq!(
+            infer_project_from_cwd(r"D:\project\eclipse-workspace\base").as_deref(),
+            Some("eclipse-workspace")
+        );
+        assert_eq!(
+            infer_project_from_cwd(r"D:\project\eco-hes").as_deref(),
+            Some("eco-hes")
+        );
+        assert_eq!(
+            infer_project_from_cwd(r"C:\Users\79235\Documents\ChatGPT\vpn").as_deref(),
+            Some("vpn")
+        );
+    }
 }

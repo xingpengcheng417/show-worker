@@ -65,6 +65,43 @@ export function formatTokenCount(tokens: number): string {
   return String(Math.round(tokens));
 }
 
+export const DEFAULT_EXCLUDED_PROJECTS: string[] = [
+  'show-work',
+  'show-worker',
+  'workbuddy2api-hub',
+  'vpn',
+  'person',
+  'templates',
+];
+
+const PERSONAL_TOPIC_REGEX =
+  /\b(mumu|clash|proxifier|powertools|workbuddy|workbuddy2api|showworker|show-work|show-worker|antigravity\s*tools)\b|下雪特效|输入框下雪|三步法|google_ai_ultra|魔戒|上外网|代理软件|模拟器代理/i;
+
+export function isExcludedProjectName(
+  projectName: string,
+  excludedProjects: string[],
+): boolean {
+  const target = projectName.trim().toLowerCase();
+  if (!target) return false;
+  return excludedProjects.some((item) => item.trim().toLowerCase() === target);
+}
+
+export function isNonWorkConversation(
+  conv: DailyConversation,
+  effectiveProject: string,
+  excludedProjects: string[],
+  filterPersonalTopics = true,
+): boolean {
+  if (isExcludedProjectName(effectiveProject, excludedProjects)) {
+    return true;
+  }
+  if (!filterPersonalTopics) {
+    return false;
+  }
+  const haystack = `${effectiveProject} ${conv.title} ${conv.preview}`;
+  return PERSONAL_TOPIC_REGEX.test(haystack);
+}
+
 export function groupConversationsByProject(
   conversations: DailyConversation[],
   projectOverrides: Record<string, string> = {},
