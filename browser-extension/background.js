@@ -8,6 +8,10 @@ const activePorts = {
 let bgPollTimer = null;
 let bgPollingInFlight = false;
 let lastDispatchedPromptId = '';
+const unacceptedPromptByTarget = {
+  gemini: null,
+  chatgpt: null,
+};
 
 async function getBridgeConfig() {
   const data = await chrome.storage.local.get({
@@ -84,6 +88,7 @@ async function pollBridgeForOpenTabs() {
     if (!port) return;
 
     lastDispatchedPromptId = pending.promptId;
+    unacceptedPromptByTarget[target] = { pending, dispatchedAt: Date.now() };
     await bridgeRequest('/api/bridge/prompt-consumed', 'POST', {
       promptId: pending.promptId,
     });
@@ -127,9 +132,26 @@ chrome.runtime.onConnect.addListener((port) => {
   activePorts[target].add(port);
   ensureBgPoller();
 
+  // 若此前刚打开的页面在弱网跳转/刷新前尚未完成填框，重连后自动补发一次
+  const cached = unacceptedPromptByTarget[target];
+  if (cached && Date.now() - cached.dispatchedAt <= 45000) {
+    try {
+      port.postMessage({ type: 'RUN_PENDING_PROMPT', pending: cached.pending });
+    } catch {
+      // ignore
+    }
+  }
+
   port.onMessage.addListener((msg) => {
     if (msg?.type === 'SW_KEEPALIVE') {
       ensureBgPoller();
+    } else if (msg?.type === 'SW_PROMPT_ACCEPTED') {
+      if (
+        unacceptedPromptByTarget[target]?.pending?.promptId === msg.promptId ||
+        !msg.promptId
+      ) {
+        unacceptedPromptByTarget[target] = null;
+      }
     }
   });
 

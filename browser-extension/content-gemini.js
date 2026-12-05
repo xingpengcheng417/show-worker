@@ -139,6 +139,13 @@
     toggleBtn.textContent = collapsed ? '展开' : '收起';
   });
 
+  const PAGE_SCRIPT_INIT_TS = Date.now();
+  let isExecutingPrompt = false;
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   function findGeminiEditor() {
     const selectors = [
       'rich-textarea .ql-editor[contenteditable="true"]',
@@ -241,6 +248,101 @@
     editor.dispatchEvent(new KeyboardEvent('keyup', evInit));
   }
 
+  function getGeminiUserQueryNodes() {
+    const selectors = [
+      'user-query',
+      'user-query-content',
+      '[data-test-id="user-query"]',
+      '.user-query-container',
+      '.query-text',
+    ];
+    for (const sel of selectors) {
+      const nodes = Array.from(document.querySelectorAll(sel)).filter(
+        (el) => (el.textContent || '').trim().length > 0,
+      );
+      if (nodes.length > 0) {
+        return nodes;
+      }
+    }
+    return [];
+  }
+
+  function isGeminiPageBootstrapping() {
+    if (document.readyState !== 'complete') return true;
+    const loadingSelectors = [
+      'mat-progress-bar[mode="indeterminate"]',
+      '.loading-spinner',
+      '[aria-busy="true"]',
+    ];
+    for (const sel of loadingSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function waitForGeminiReady(timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    let stableHits = 0;
+
+    setStatus('⏳ 等待网页端 Gemini 完全加载就绪...');
+    while (Date.now() < deadline) {
+      const editor = findGeminiEditor();
+      if (editor && document.readyState === 'complete' && !isGeminiPageBootstrapping()) {
+        stableHits += 1;
+        if (stableHits >= 3) {
+          // 刚打开的新页面额外缓冲 1.2s，等 Angular 事件与后端初始化完成
+          const pageAge = Date.now() - PAGE_SCRIPT_INIT_TS;
+          if (pageAge < 6000) {
+            await sleep(Math.min(1400, 6000 - pageAge));
+          }
+          return true;
+        }
+      } else {
+        stableHits = 0;
+      }
+      await sleep(350);
+    }
+    return Boolean(findGeminiEditor());
+  }
+
+  async function waitForGeminiSendButtonReady(timeoutMs = 7000) {
+    const deadline = Date.now() + timeoutMs;
+    let nudged = false;
+    while (Date.now() < deadline) {
+      const btn = findGeminiSendButton();
+      if (btn) return btn;
+      if (!nudged && Date.now() > deadline - timeoutMs + 1500) {
+        nudged = true;
+        const editor = findGeminiEditor();
+        if (editor) {
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+          editor.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+      await sleep(350);
+    }
+    return findGeminiSendButton();
+  }
+
+  function hasGeminiSubmissionStarted(baseline) {
+    if (isGeminiGenerating()) return true;
+    if (getGeminiUserQueryNodes().length > baseline.userCount) return true;
+    const nodes = getGeminiResponseNodes();
+    if (nodes.length > baseline.responseCount) return true;
+    const latest = extractLatestGeminiMarkdown();
+    if (latest && latest !== baseline.responseText) return true;
+    if (
+      !/^\/app\/[^/]+/.test(baseline.pathname) &&
+      /^\/app\/[^/]+/.test(window.location.pathname)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async function ensureFreshGeminiChatIfNeeded() {
     // 若当前在历史会话页（/app/<id>），在同一标签页内点击「发起新对话」以复用此标签页而不新开窗口
     if (!/^\/app\/[^/]+/.test(window.location.pathname)) {
@@ -265,10 +367,11 @@
     }
     if (!btn) return;
     btn.click();
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 200));
-      if (findGeminiEditor() && !editorStillHasText()) {
+      await sleep(250);
+      if (!/^\/app\/[^/]+/.test(window.location.pathname) && findGeminiEditor() && !editorStillHasText()) {
+        await sleep(500);
         break;
       }
     }
@@ -513,88 +616,136 @@
     }, 900);
   }
 
-  function clickSendWithRetry(attempt, onSent) {
-    const sendBtn = findGeminiSendButton();
-    if (sendBtn) {
-      sendBtn.click();
-      setTimeout(() => {
-        if (!editorStillHasText() || isGeminiGenerating()) {
-          onSent(true);
-        } else if (attempt < 5) {
+  async function submitGeminiWithNetworkRetry(promptText, baseline) {
+    const maxRounds = 4;
+    for (let round = 1; round <= maxRounds; round += 1) {
+      if (hasGeminiSubmissionStarted(baseline)) {
+        return true;
+      }
+
+      // 若页面水合过程中把输入框冲清空了，自动重新填入
+      if (!editorStillHasText()) {
+        setStatus(
+          round === 1
+            ? '✍️ 正在填入日报素材...'
+            : `⏳ 页面刚加载完毕，第 ${round}/${maxRounds} 次重新填入并提交...`,
+        );
+        const filled = fillPromptIntoEditor(promptText);
+        if (!filled) {
+          await sleep(1200);
+          continue;
+        }
+        await sleep(450);
+      }
+
+      const sendBtn = await waitForGeminiSendButtonReady(round === 1 ? 7000 : 5000);
+      if (sendBtn) {
+        sendBtn.click();
+      } else {
+        triggerEnterOnEditor();
+      }
+
+      // 观察最多 4.8 秒，等待真实发送信号（停止按钮 / 用户气泡 / 新回复 / 会话 URL 变更）
+      const confirmDeadline = Date.now() + 4800;
+      let triedEnterFallback = false;
+      while (Date.now() < confirmDeadline) {
+        await sleep(350);
+        if (hasGeminiSubmissionStarted(baseline)) {
+          return true;
+        }
+        // 点击按钮 1.2 秒后文本仍原封不动留在输入框里，补一次 Enter
+        if (!triedEnterFallback && Date.now() > confirmDeadline - 3600 && editorStillHasText()) {
+          triedEnterFallback = true;
           triggerEnterOnEditor();
-          setTimeout(() => {
-            if (!editorStillHasText() || isGeminiGenerating()) {
-              onSent(true);
-            } else {
-              clickSendWithRetry(attempt + 1, onSent);
-            }
-          }, 450);
-        } else {
-          onSent(false);
         }
-      }, 500);
-      return;
+      }
+
+      if (round < maxRounds) {
+        setStatus(`⏳ 网络较慢未确认发出，正在进行第 ${round + 1}/${maxRounds} 次自动重试...`);
+        await sleep(1200);
+      }
     }
-    if (attempt >= 2) {
-      triggerEnterOnEditor();
-      setTimeout(() => {
-        if (!editorStillHasText() || isGeminiGenerating()) {
-          onSent(true);
-        } else if (attempt < 5) {
-          clickSendWithRetry(attempt + 1, onSent);
-        } else {
-          onSent(false);
-        }
-      }, 450);
-      return;
-    }
-    if (attempt < 5) {
-      setTimeout(() => clickSendWithRetry(attempt + 1, onSent), 450);
-    } else {
-      onSent(false);
-    }
+    return hasGeminiSubmissionStarted(baseline);
   }
 
   async function executePendingPrompt(pending, alreadyConsumed = false) {
     if (!pending || !pending.prompt) return;
     if (pending.promptId && pending.promptId === lastConsumedPromptId) return;
+    if (isExecutingPrompt) return;
+    isExecutingPrompt = true;
 
-    await ensureFreshGeminiChatIfNeeded();
+    try {
+      const pageReady = await waitForGeminiReady(25000);
+      if (!pageReady) {
+        setStatus('⏳ 页面加载超时，未找到 Gemini 输入框，请等网页加载完成后点「拉取并填入日报素材」。');
+        return;
+      }
 
-    const baselineCount = getGeminiResponseNodes().length;
-    const baselineText = extractLatestGeminiMarkdown();
+      await ensureFreshGeminiChatIfNeeded();
 
-    const ok = fillPromptIntoEditor(pending.prompt);
-    if (!ok) {
-      setStatus('检测到待投递素材，但未找到 Gemini 输入框，请进入聊天页面后点「拉取并填入日报素材」。');
-      return;
-    }
+      const baseline = {
+        userCount: getGeminiUserQueryNodes().length,
+        responseCount: getGeminiResponseNodes().length,
+        responseText: extractLatestGeminiMarkdown(),
+        pathname: window.location.pathname,
+      };
 
-    lastConsumedPromptId = pending.promptId || `local-${Date.now()}`;
-    lastKnownDateLabel = pending.dateLabel || '';
-    if (!alreadyConsumed && pending.promptId) {
-      await chrome.runtime.sendMessage({
-        type: 'BRIDGE_CONSUME_PROMPT',
-        promptId: pending.promptId,
-      });
-    }
+      const ok = fillPromptIntoEditor(pending.prompt);
+      if (!ok) {
+        setStatus('检测到待投递素材，但未找到 Gemini 输入框，请进入聊天页面后点「拉取并填入日报素材」。');
+        return;
+      }
 
-    if (pending.autoSubmit) {
-      setTimeout(() => {
-        clickSendWithRetry(0, (clicked) => {
-          if (clicked) {
-            if (pending.autoReturn) {
-              startAutoReturnWatcher(pending.dateLabel || '', baselineCount, baselineText);
-            } else {
-              setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
-            }
-          } else {
-            setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请手动点发送，完成后点下方按钮回传。`);
-          }
+      lastConsumedPromptId = pending.promptId || `local-${Date.now()}`;
+      lastKnownDateLabel = pending.dateLabel || '';
+      if (bgPort) {
+        try {
+          bgPort.postMessage({ type: 'SW_PROMPT_ACCEPTED', promptId: pending.promptId });
+        } catch {
+          // ignore
+        }
+      }
+      if (!alreadyConsumed && pending.promptId) {
+        await chrome.runtime.sendMessage({
+          type: 'BRIDGE_CONSUME_PROMPT',
+          promptId: pending.promptId,
         });
-      }, 450);
-    } else {
-      setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+      }
+
+      if (pending.autoSubmit) {
+        await sleep(500);
+        const submitted = await submitGeminiWithNetworkRetry(pending.prompt, baseline);
+        if (submitted) {
+          if (pending.autoReturn) {
+            startAutoReturnWatcher(
+              pending.dateLabel || '',
+              baseline.responseCount,
+              baseline.responseText,
+            );
+          } else {
+            setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
+          }
+        } else {
+          // 极端弱网未能自动确认发出时，确保素材保留在输入框并继续监听，方便用户手动补点发送后仍自动回传
+          if (!editorStillHasText()) {
+            fillPromptIntoEditor(pending.prompt);
+          }
+          if (pending.autoReturn) {
+            startAutoReturnWatcher(
+              pending.dateLabel || '',
+              baseline.responseCount,
+              baseline.responseText,
+            );
+          }
+          setStatus(
+            `⚠️ 网络较慢导致自动提交未确认成功，日报素材已保留在输入框中；网络恢复后手动点发送即可自动回传！`,
+          );
+        }
+      } else {
+        setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+      }
+    } finally {
+      isExecutingPrompt = false;
     }
   }
 

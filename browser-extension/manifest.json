@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ShowWorker 日报桥接助手",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "连接本地 ShowWorker：静默复用已打开的网页端 Gemini / ChatGPT 标签页一键生成并自动回传保存极简日报。",
   "permissions": ["storage"],
   "host_permissions": [
