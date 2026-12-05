@@ -103,6 +103,7 @@ pub fn run() {
             commands::search_workspace,
             commands::doc_export_html,
             commands::check_github_latest_release,
+            commands::download_and_install_release,
             commands::open_external_url,
             commands::daily_scan_conversations,
             commands::daily_build_prompt,

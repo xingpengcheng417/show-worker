@@ -161,7 +161,7 @@ export interface UpdateInfo {
   currentVersion: string;
   date?: string;
   body?: string;
-  installMode?: 'native' | 'external';
+  installMode?: 'native' | 'direct' | 'external';
   downloadUrl?: string;
   releaseUrl?: string;
 }

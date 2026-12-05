@@ -3,6 +3,7 @@ import {
   calcDownloadPercent,
   checkAppUpdate,
   compareSemver,
+  isDirectInstallerUrl,
   shouldPromptUpdate,
 } from '@/services/updater/updateService';
 
@@ -31,5 +32,26 @@ describe('自动更新辅助逻辑', () => {
   it('非 Tauri 浏览器环境下优雅返回 unsupported', async () => {
     const res = await checkAppUpdate();
     expect(res).toEqual({ status: 'unsupported' });
+  });
+
+  it('仅对官方 GitHub Release 安装包直链启用应用内直接下载安装', () => {
+    expect(
+      isDirectInstallerUrl(
+        'https://github.com/xingpengcheng417/show-worker/releases/download/v0.1.4/ShowWorker_0.1.4_x64-setup.exe',
+      ),
+    ).toBe(true);
+    expect(
+      isDirectInstallerUrl(
+        'https://github.com/xingpengcheng417/show-worker/releases/download/v0.1.4/ShowWorker_0.1.4_universal.dmg',
+      ),
+    ).toBe(true);
+    expect(
+      isDirectInstallerUrl(
+        'https://github.com/xingpengcheng417/show-worker/releases/tag/v0.1.4',
+      ),
+    ).toBe(false);
+    expect(
+      isDirectInstallerUrl('https://evil.example.com/ShowWorker_0.1.4_x64-setup.exe'),
+    ).toBe(false);
   });
 });

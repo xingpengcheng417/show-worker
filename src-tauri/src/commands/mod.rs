@@ -15,8 +15,9 @@ use crate::storage::{
 use crate::AppState;
 use chrono::Local;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 fn make_doc_id(uri: &str) -> String {
     let mut hash: i32 = 0;
@@ -218,6 +219,228 @@ fn validate_external_url(url: &str) -> Result<(), String> {
         return Err("链接中包含非法空白或控制字符".to_string());
     }
     Ok(())
+}
+
+const OFFICIAL_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/xingpengcheng417/show-worker/releases/download/";
+
+fn validate_release_download_url(url: &str) -> Result<String, String> {
+    validate_external_url(url)?;
+    if !url.starts_with(OFFICIAL_RELEASE_DOWNLOAD_PREFIX) {
+        return Err("仅允许从 ShowWorker 官方 GitHub Releases 下载安装包".to_string());
+    }
+    let clean_url = url.split('?').next().unwrap_or(url);
+    let raw_name = clean_url
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法从下载地址解析安装包文件名".to_string())?;
+    if raw_name.contains("..") || raw_name.contains('/') || raw_name.contains('\\') {
+        return Err("安装包文件名包含非法路径字符".to_string());
+    }
+    let lower = raw_name.to_ascii_lowercase();
+    if !(lower.ends_with(".exe")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".dmg")
+        || lower.ends_with(".tar.gz"))
+    {
+        return Err(format!("不支持自动安装的资产类型: {raw_name}"));
+    }
+    Ok(raw_name.to_string())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDownloadProgressEvent {
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    percent: u8,
+    phase: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectInstallResult {
+    pub action: String,
+    pub file_path: String,
+}
+
+#[tauri::command]
+pub async fn download_and_install_release(
+    app: tauri::AppHandle,
+    download_url: String,
+    version: String,
+) -> Result<DirectInstallResult, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, download_url, version);
+        return Err("移动端暂不支持应用内自动安装".to_string());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let file_name = validate_release_download_url(&download_url)?;
+        let updates_dir = std::env::temp_dir().join("showworker-updates");
+        fs::create_dir_all(&updates_dir)
+            .map_err(|e| format!("创建临时更新目录失败: {e}"))?;
+
+        let safe_ver: String = version
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        let target_name = if !safe_ver.is_empty() && !file_name.contains(&safe_ver) {
+            format!("v{safe_ver}_{file_name}")
+        } else {
+            file_name
+        };
+        let final_path = updates_dir.join(&target_name);
+        let part_path = updates_dir.join(format!("{target_name}.part"));
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(300))
+            .user_agent("ShowWorker-Updater")
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+        let mut resp = client
+            .get(&download_url)
+            .send()
+            .await
+            .map_err(|e| format!("下载安装包失败（请检查网络或代理）: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("下载安装包返回异常状态码: {}", resp.status()));
+        }
+
+        let total_bytes = resp.content_length();
+        let _ = app.emit(
+            "showworker://update-download-progress",
+            UpdateDownloadProgressEvent {
+                downloaded_bytes: 0,
+                total_bytes,
+                percent: 0,
+                phase: "downloading".to_string(),
+            },
+        );
+
+        let file = fs::File::create(&part_path)
+            .map_err(|e| format!("创建临时安装包文件失败: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        let mut downloaded_bytes: u64 = 0;
+        let mut last_emit = std::time::Instant::now();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取安装包数据流中断: {e}"))?
+        {
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("写入临时安装包失败: {e}"))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+
+            if last_emit.elapsed() >= std::time::Duration::from_millis(80) {
+                let percent = total_bytes
+                    .filter(|&t| t > 0)
+                    .map(|t| ((downloaded_bytes.saturating_mul(100)) / t).min(99) as u8)
+                    .unwrap_or(0);
+                let _ = app.emit(
+                    "showworker://update-download-progress",
+                    UpdateDownloadProgressEvent {
+                        downloaded_bytes,
+                        total_bytes,
+                        percent,
+                        phase: "downloading".to_string(),
+                    },
+                );
+                last_emit = std::time::Instant::now();
+            }
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("刷新安装包磁盘缓存失败: {e}"))?;
+        drop(writer);
+
+        if downloaded_bytes < 100 * 1024 {
+            let _ = fs::remove_file(&part_path);
+            return Err("下载到的安装包体积异常过小，可能被网络代理拦截".to_string());
+        }
+
+        if final_path.exists() {
+            let _ = fs::remove_file(&final_path);
+        }
+        fs::rename(&part_path, &final_path)
+            .map_err(|e| format!("保存安装包文件失败: {e}"))?;
+
+        let _ = app.emit(
+            "showworker://update-download-progress",
+            UpdateDownloadProgressEvent {
+                downloaded_bytes,
+                total_bytes: total_bytes.or(Some(downloaded_bytes)),
+                percent: 100,
+                phase: "installing".to_string(),
+            },
+        );
+
+        let display_path = normalize_path_str(&final_path);
+
+        #[cfg(target_os = "windows")]
+        {
+            let lower = display_path.to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                std::process::Command::new(&final_path)
+                    .args(["/P", "/UPDATE", "/R"])
+                    .spawn()
+                    .map_err(|e| format!("拉起自动安装程序失败: {e}"))?;
+            } else if lower.ends_with(".msi") {
+                std::process::Command::new("msiexec")
+                    .args(["/i", &display_path, "/passive"])
+                    .spawn()
+                    .map_err(|e| format!("拉起 MSI 安装程序失败: {e}"))?;
+            } else {
+                return Err(format!("Windows 不支持自动执行该格式: {display_path}"));
+            }
+
+            let app_for_exit = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                app_for_exit.exit(0);
+            });
+
+            return Ok(DirectInstallResult {
+                action: "relaunching".to_string(),
+                file_path: display_path,
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&final_path)
+                .spawn()
+                .map_err(|e| format!("无法打开已下载的 macOS 安装包: {e}"))?;
+            return Ok(DirectInstallResult {
+                action: "opened_installer".to_string(),
+                file_path: display_path,
+            });
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&final_path)
+                .spawn()
+                .map_err(|e| format!("无法打开已下载的安装包: {e}"))?;
+            return Ok(DirectInstallResult {
+                action: "opened_installer".to_string(),
+                file_path: display_path,
+            });
+        }
+    }
 }
 
 #[tauri::command]
@@ -574,7 +797,7 @@ pub fn daily_open_extension_folder(state: State<'_, AppState>) -> Result<String,
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_release_download_url, validate_external_url};
+    use super::{pick_release_download_url, validate_external_url, validate_release_download_url};
     use crate::storage::normalize_path_str;
     use std::path::Path;
 
@@ -633,5 +856,31 @@ mod tests {
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("https://example.com/a b").is_err());
         assert!(validate_external_url("").is_err());
+    }
+
+    #[test]
+    fn validate_release_download_url_only_allows_official_assets() {
+        assert_eq!(
+            validate_release_download_url(
+                "https://github.com/xingpengcheng417/show-worker/releases/download/v0.1.4/ShowWorker_0.1.4_x64-setup.exe"
+            )
+            .as_deref(),
+            Ok("ShowWorker_0.1.4_x64-setup.exe")
+        );
+        assert_eq!(
+            validate_release_download_url(
+                "https://github.com/xingpengcheng417/show-worker/releases/download/v0.1.4/ShowWorker_0.1.4_universal.dmg"
+            )
+            .as_deref(),
+            Ok("ShowWorker_0.1.4_universal.dmg")
+        );
+        assert!(validate_release_download_url(
+            "https://github.com/xingpengcheng417/show-worker/releases/tag/v0.1.4"
+        )
+        .is_err());
+        assert!(validate_release_download_url(
+            "https://evil.example.com/ShowWorker_0.1.4_x64-setup.exe"
+        )
+        .is_err());
     }
 }

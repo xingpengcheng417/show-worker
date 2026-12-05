@@ -1,5 +1,6 @@
 import { CheckCircle2, DownloadCloud, RefreshCw, X } from 'lucide-react';
 import type { UpdateInfo, UpdateProgress, UpdateStatus } from '@/core/models';
+import { openExternalUpdateUrl } from '@/services/updater/updateService';
 
 interface UpdateModalProps {
   open: boolean;
@@ -104,8 +105,21 @@ export function UpdateModal({
           )}
 
           {status === 'error' && (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-red-500 leading-relaxed">
-              检查或安装更新失败：{errorMessage || '请检查网络连接或代理设置后重试'}
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-red-500 leading-relaxed space-y-2">
+              <div>检查或安装更新失败：{errorMessage || '请检查网络连接或代理设置后重试'}</div>
+              {(updateInfo?.downloadUrl || updateInfo?.releaseUrl) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUpdateUrl(
+                      updateInfo.downloadUrl || updateInfo.releaseUrl || '',
+                    )
+                  }
+                  className="underline font-medium cursor-pointer"
+                >
+                  改为在浏览器中手动下载安装包
+                </button>
+              )}
             </div>
           )}
 
@@ -132,6 +146,19 @@ export function UpdateModal({
                 {updateInfo.body?.trim() || '包含体验优化与稳定性修复。'}
               </div>
 
+              {updateInfo.installMode === 'direct' && (
+                <div
+                  className="rounded-lg border px-2.5 py-2 leading-relaxed"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-canvas)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  将在应用内直接下载官方安装包并自动覆盖安装重启，保留全部本地配置，无需手动打开网页。
+                </div>
+              )}
+
               {updateInfo.installMode === 'external' && (
                 <div
                   className="rounded-lg border px-2.5 py-2 leading-relaxed"
@@ -141,7 +168,7 @@ export function UpdateModal({
                     color: 'var(--text-muted)',
                   }}
                 >
-                  当前发布包未启用应用内静默签名升级，点击后将打开浏览器下载最新安装包，双击覆盖安装即可保留配置。
+                  未匹配到直链安装包，点击后将打开 GitHub Release 页面手动选择安装包。
                 </div>
               )}
 
@@ -217,7 +244,11 @@ export function UpdateModal({
                   color: 'var(--accent-fg)',
                 }}
               >
-                {updateInfo.installMode === 'external' ? '前往下载安装包' : '立即更新并重启'}
+                {updateInfo.installMode === 'external'
+                  ? '前往下载安装包'
+                  : updateInfo.installMode === 'direct'
+                    ? '立即下载并自动安装'
+                    : '立即更新并重启'}
               </button>
             </>
           ) : (

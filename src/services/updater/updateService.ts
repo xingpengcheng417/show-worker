@@ -1,9 +1,39 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
 import type { UpdateInfo, UpdateProgress } from '@/core/models';
 import { isTauriRuntime } from '@/services/platform';
+
+const OFFICIAL_RELEASE_DOWNLOAD_PREFIX =
+  'https://github.com/xingpengcheng417/show-worker/releases/download/';
+
+export interface DirectInstallResult {
+  action: 'relaunching' | 'opened_installer' | string;
+  filePath: string;
+}
+
+interface DirectDownloadProgressPayload {
+  downloadedBytes: number;
+  totalBytes?: number;
+  percent: number;
+  phase: 'downloading' | 'installing' | string;
+}
+
+export function isDirectInstallerUrl(url?: string): boolean {
+  if (!url) return false;
+  if (!url.startsWith(OFFICIAL_RELEASE_DOWNLOAD_PREFIX)) {
+    return false;
+  }
+  const clean = url.split('?')[0].toLowerCase();
+  return (
+    clean.endsWith('.exe') ||
+    clean.endsWith('.msi') ||
+    clean.endsWith('.dmg') ||
+    clean.endsWith('.tar.gz')
+  );
+}
 
 interface GithubReleasePayload {
   version: string;
@@ -116,7 +146,7 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
           currentVersion,
           date: release.date,
           body: release.body,
-          installMode: 'external',
+          installMode: isDirectInstallerUrl(release.downloadUrl) ? 'direct' : 'external',
           downloadUrl: release.downloadUrl,
           releaseUrl: release.releaseUrl,
         },
@@ -132,6 +162,37 @@ export async function checkAppUpdate(): Promise<UpdateCheckResult> {
 
 export async function openExternalUpdateUrl(url: string): Promise<void> {
   await invoke('open_external_url', { url });
+}
+
+export async function downloadAndInstallRelease(
+  downloadUrl: string,
+  version: string,
+  onProgress: (progress: UpdateProgress, phase: 'downloading' | 'installing') => void,
+): Promise<DirectInstallResult> {
+  const unlisten = await listen<DirectDownloadProgressPayload>(
+    'showworker://update-download-progress',
+    (event) => {
+      const p = event.payload;
+      if (!p) return;
+      onProgress(
+        {
+          downloadedBytes: p.downloadedBytes,
+          totalBytes: p.totalBytes,
+          percent: p.percent,
+        },
+        p.phase === 'installing' ? 'installing' : 'downloading',
+      );
+    },
+  );
+
+  try {
+    return await invoke<DirectInstallResult>('download_and_install_release', {
+      downloadUrl,
+      version,
+    });
+  } finally {
+    unlisten();
+  }
 }
 
 export async function installAppUpdate(

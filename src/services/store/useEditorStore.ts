@@ -32,6 +32,7 @@ import {
 } from '@/services/recovery/snapshotStore';
 import {
   checkAppUpdate,
+  downloadAndInstallRelease,
   getAppVersion,
   installAppUpdate,
   openExternalUpdateUrl,
@@ -732,6 +733,49 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   async installAvailableUpdate() {
     const info = get().availableUpdate;
     if (!pendingUpdateHandle) {
+      if (info?.installMode === 'direct' && info.downloadUrl) {
+        set({
+          updateStatus: 'downloading',
+          updateProgress: { downloadedBytes: 0, percent: 0 },
+          updateError: null,
+        });
+        try {
+          const result = await downloadAndInstallRelease(
+            info.downloadUrl,
+            info.version,
+            (progress, phase) => {
+              set({
+                updateStatus:
+                  phase === 'installing' || progress.percent >= 100
+                    ? 'installing'
+                    : 'downloading',
+                updateProgress: progress,
+              });
+            },
+          );
+          if (result.action === 'relaunching') {
+            set({
+              updateStatus: 'installing',
+              updateProgress: {
+                downloadedBytes: get().updateProgress.downloadedBytes,
+                totalBytes: get().updateProgress.totalBytes,
+                percent: 100,
+              },
+            });
+            get().notify(`v${info.version} 下载完成，正在自动安装并重启...`);
+          } else {
+            set({ updateModalOpen: false, updateStatus: 'available' });
+            get().notify(`v${info.version} 安装包已在应用内下载完成并打开，请按提示完成更新`);
+          }
+        } catch (err) {
+          set({
+            updateStatus: 'error',
+            updateError: err instanceof Error ? err.message : String(err),
+          });
+        }
+        return;
+      }
+
       if (info?.installMode === 'external') {
         const targetUrl = info.downloadUrl || info.releaseUrl;
         if (targetUrl) {
