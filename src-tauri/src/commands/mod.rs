@@ -811,8 +811,8 @@ pub fn daily_load_saved_reports(
         if !fname.ends_with(".md") || fname.contains("周报") {
             continue;
         }
-        // 匹配形如 2026-12-04-日报.md 的前 10 位日期前缀
-        if fname.len() < 10 {
+        // 匹配形如 2026-12-04-日报.md 的前 10 位 ASCII 日期前缀（先校验 UTF-8 字符边界，避免中文开头文件名触发切片 panic）
+        if fname.len() < 10 || !fname.is_char_boundary(10) {
             continue;
         }
         let date_prefix = &fname[..10];
