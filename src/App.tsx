@@ -15,7 +15,14 @@ import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
 import { AboutModal } from './components/AboutModal';
 import { DailyReportModal } from './components/DailyReportModal';
+import { ImPublishModal } from './components/ImPublishModal';
 import type { IncomingDailyReport } from './core/models';
+import {
+  copyAsImPlainText,
+  copyAsRichDocument,
+  exportDocumentAsLongPng,
+  exportDocumentAsPdf,
+} from './services/export/exportService';
 import { isTauriRuntime } from './services/platform';
 import { shouldPromptUpdate } from './services/updater/updateService';
 
@@ -51,6 +58,12 @@ export function App() {
   const [dailyModalOpen, setDailyModalOpen] = useState(false);
   const [incomingDailyReport, setIncomingDailyReport] = useState<IncomingDailyReport | null>(null);
   const [gptSyncVersion, setGptSyncVersion] = useState(0);
+  const [imPublishState, setImPublishState] = useState<{
+    open: boolean;
+    markdown: string;
+    fileName?: string;
+    dateLabel?: string;
+  }>({ open: false, markdown: '' });
   const wysiwygRef = useRef<MilkdownEditorHandle | null>(null);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -199,7 +212,7 @@ export function App() {
     <div
       data-theme={store.settings.theme}
       data-platform={store.platform}
-      className="h-screen w-screen flex flex-col overflow-hidden"
+      className="h-screen w-screen flex flex-col overflow-hidden print-expand"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
       <TitleBar
@@ -214,9 +227,63 @@ export function App() {
         onToggleSlashMenu={() => store.setSlashMenuOpen(!store.slashMenuOpen)}
         onToggleViewMode={() => store.toggleViewMode()}
         onSave={() => void store.saveDocument(true)}
+        onCopyImPlain={() => {
+          if (!store.session) return;
+          void copyAsImPlainText(store.session.currentContent)
+            .then(({ charCount }) => {
+              store.notify(`已复制 IM 汇报纯文本（${charCount} 字），可直接粘贴到微信 / 企微 / 飞书`);
+            })
+            .catch((err) => {
+              store.notify(`复制失败：${err instanceof Error ? err.message : String(err)}`);
+            });
+        }}
+        onCopyRich={() => {
+          if (!store.session) return;
+          const html = wysiwygRef.current?.getRenderedHtml() ?? '';
+          void copyAsRichDocument(store.session.currentContent, html)
+            .then(() => {
+              store.notify('已复制富文本格式，可直接粘贴到飞书文档 / Word / 邮件');
+            })
+            .catch((err) => {
+              store.notify(`复制富文本失败：${err instanceof Error ? err.message : String(err)}`);
+            });
+        }}
+        onExportPdf={() => {
+          if (!store.session) return;
+          void exportDocumentAsPdf(async () => {
+            if (store.session?.viewMode === 'source') {
+              store.toggleViewMode('wysiwyg');
+            }
+          });
+        }}
+        onExportPng={() => {
+          if (!store.session) return;
+          store.notify('正在渲染高清分享长图...');
+          const html = wysiwygRef.current?.getRenderedHtml() ?? '';
+          void exportDocumentAsLongPng({
+            fileName: store.session.fileName,
+            markdown: store.session.currentContent,
+            renderedHtml: html,
+            theme: store.settings.theme,
+          })
+            .then((savedPath) => {
+              store.notify(`已导出高清长图：${savedPath}`);
+            })
+            .catch((err) => {
+              store.notify(`导出长图失败：${err instanceof Error ? err.message : String(err)}`);
+            });
+        }}
         onExportHtml={() => {
           const html = wysiwygRef.current?.getRenderedHtml() ?? '';
           void store.exportHtml(html);
+        }}
+        onOpenImPublish={() => {
+          if (!store.session) return;
+          setImPublishState({
+            open: true,
+            markdown: store.session.currentContent,
+            fileName: store.session.fileName,
+          });
         }}
         onToggleFocus={() => store.toggleFocusMode()}
         onToggleTypewriter={() => store.toggleTypewriterMode()}
@@ -230,7 +297,7 @@ export function App() {
         !store.updateModalOpen &&
         shouldPromptUpdate(store.availableUpdate.version, store.settings.skippedUpdateVersion) && (
           <div
-            className="px-4 py-2 text-xs flex items-center justify-between border-b"
+            className="px-4 py-2 text-xs flex items-center justify-between border-b no-print"
             style={{
               backgroundColor: 'var(--accent-soft)',
               borderColor: 'var(--border-subtle)',
@@ -263,7 +330,7 @@ export function App() {
       {/* 崩溃恢复与外部修改冲突提醒条 */}
       {store.pendingRecovery && (
         <div
-          className="px-4 py-2 text-xs flex items-center justify-between border-b"
+          className="px-4 py-2 text-xs flex items-center justify-between border-b no-print"
           style={{
             backgroundColor: 'var(--accent-soft)',
             borderColor: 'var(--border-subtle)',
@@ -293,7 +360,7 @@ export function App() {
 
       {store.session?.syncConflict === 'external_modified' && (
         <div
-          className="px-4 py-2 text-xs flex items-center justify-between border-b bg-amber-500/15"
+          className="px-4 py-2 text-xs flex items-center justify-between border-b bg-amber-500/15 no-print"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <span>磁盘上的文件已被外部程序修改，是否重新加载？</span>
@@ -317,7 +384,7 @@ export function App() {
         </div>
       )}
 
-      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+      <div className="flex-1 flex min-h-0 relative overflow-hidden print-expand">
         <Sidebar
           visible={store.machineState.sidebarVisible}
           activeTab={store.machineState.activeSidebarTab}
@@ -342,7 +409,7 @@ export function App() {
         />
 
         {/* 主画布区域 */}
-        <main className="flex-1 flex flex-col min-w-0 relative overflow-hidden">
+        <main className="flex-1 flex flex-col min-w-0 relative overflow-hidden print-expand">
           {!store.session ? (
             <div
               className="flex-1 flex flex-col items-center justify-center p-6 text-center text-sm"
@@ -356,7 +423,7 @@ export function App() {
           ) : store.session.viewMode === 'wysiwyg' ? (
             <div
               ref={canvasScrollRef}
-              className={`flex-1 overflow-y-auto thin-scroll px-3 sm:px-6 ${
+              className={`flex-1 overflow-y-auto thin-scroll px-3 sm:px-6 print-expand ${
                 store.focusMode ? 'focus-mode-active' : ''
               }`}
             >
@@ -395,7 +462,7 @@ export function App() {
           {/* 斜杠命令菜单 */}
           {store.slashMenuOpen && (
             <div
-              className="absolute top-3 right-4 z-40 w-64 rounded-xl border shadow-xl p-1.5 text-xs"
+              className="absolute top-3 right-4 z-40 w-64 rounded-xl border shadow-xl p-1.5 text-xs no-print"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-subtle)',
@@ -443,7 +510,7 @@ export function App() {
           {/* Toast 反馈 */}
           {store.toastMessage && (
             <div
-              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full text-xs font-medium shadow-md"
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full text-xs font-medium shadow-md no-print"
               style={{
                 backgroundColor: 'var(--text-primary)',
                 color: 'var(--bg-canvas)',
@@ -456,7 +523,7 @@ export function App() {
       </div>
 
       {/* 桌面状态栏 / 移动端快捷符号条 */}
-      <div className="hidden md:block">
+      <div className="hidden md:block no-print">
         <StatusBar
           session={store.session}
           platform={store.platform}
@@ -475,10 +542,12 @@ export function App() {
       </div>
 
       {store.session && (
-        <MobileToolbar
-          viewMode={store.session.viewMode}
-          onAction={handleMobileAction}
-        />
+        <div className="no-print">
+          <MobileToolbar
+            viewMode={store.session.viewMode}
+            onAction={handleMobileAction}
+          />
+        </div>
       )}
 
       <UpdateModal
@@ -514,6 +583,23 @@ export function App() {
           await store.refreshTree();
           await store.openDocument(filePath);
         }}
+        onOpenImPublish={(markdown, dateLabel, isWeekly) => {
+          setImPublishState({
+            open: true,
+            markdown,
+            fileName: `${dateLabel}-${isWeekly ? '周报' : '日报'}.md`,
+            dateLabel,
+          });
+        }}
+        onNotify={(msg) => store.notify(msg)}
+      />
+
+      <ImPublishModal
+        open={imPublishState.open}
+        markdown={imPublishState.markdown}
+        fileName={imPublishState.fileName}
+        dateLabel={imPublishState.dateLabel}
+        onClose={() => setImPublishState((prev) => ({ ...prev, open: false }))}
         onNotify={(msg) => store.notify(msg)}
       />
     </div>

@@ -3,7 +3,9 @@ pub mod bridge;
 pub mod claude;
 pub mod codex;
 pub mod generator;
+pub mod git_commits;
 pub mod gpt;
+pub mod im_webhook;
 pub mod quota;
 pub mod sanitizer;
 
@@ -18,6 +20,7 @@ pub enum ConversationSource {
     Codex,
     Claude,
     Chatgpt,
+    Git,
 }
 
 impl ConversationSource {
@@ -27,6 +30,7 @@ impl ConversationSource {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
             Self::Chatgpt => "ChatGPT",
+            Self::Git => "Git",
         }
     }
 }
@@ -298,6 +302,7 @@ pub fn scan_all_sources(
     end_date: &str,
     sources: &[ConversationSource],
     gpt_store_path: &std::path::Path,
+    git_roots: Option<&[String]>,
 ) -> Result<DailyScanResult, String> {
     let (start, end) = parse_date_range(start_date, end_date)?;
     let include = |target: ConversationSource| sources.is_empty() || sources.contains(&target);
@@ -329,6 +334,16 @@ pub fn scan_all_sources(
         let (items, note) = claude::scan_default(start, end);
         stats.push(SourceScanStat {
             source: ConversationSource::Claude,
+            count: items.len(),
+            note,
+        });
+        all.extend(items);
+    }
+
+    if sources.contains(&ConversationSource::Git) {
+        let (items, note) = git_commits::scan_with_roots(start, end, git_roots);
+        stats.push(SourceScanStat {
+            source: ConversationSource::Git,
             count: items.len(),
             note,
         });

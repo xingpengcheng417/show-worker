@@ -11,10 +11,13 @@ import type {
   DetectedGeneratorProvider,
   DirectGenerateResult,
   DirectGeneratorProviderId,
+  ImPublishPayload,
+  ImPublishResult,
+  SavedDailyReportItem,
 } from '@/core/models';
 import { isTauriRuntime } from '@/services/platform';
 
-export type DatePreset = 'today' | 'yesterday' | 'last7days';
+export type DatePreset = 'today' | 'yesterday' | 'thisWeek' | 'last7days';
 
 export interface ProjectConversationGroup {
   projectName: string;
@@ -44,6 +47,13 @@ export function getPresetDateRange(
     y.setDate(y.getDate() - 1);
     const day = formatLocalDate(y);
     return { startDate: day, endDate: day };
+  }
+  if (preset === 'thisWeek') {
+    const dayOfWeek = base.getDay();
+    const diffToMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
+    const monday = new Date(base);
+    monday.setDate(monday.getDate() - diffToMonday);
+    return { startDate: formatLocalDate(monday), endDate: formatLocalDate(base) };
   }
   const start = new Date(base);
   start.setDate(start.getDate() - 6);
@@ -143,10 +153,16 @@ export function groupConversationsByProject(
   return groups;
 }
 
+export async function getDefaultGitRoots(): Promise<string[]> {
+  if (!isTauriRuntime) return [];
+  return invoke<string[]>('daily_default_git_roots');
+}
+
 export async function scanDailyConversations(
   startDate: string,
   endDate: string,
   sources: ConversationSource[],
+  gitRoots?: string[],
 ): Promise<DailyScanResult> {
   if (!isTauriRuntime) {
     return {
@@ -166,6 +182,7 @@ export async function scanDailyConversations(
     startDate,
     endDate,
     sources,
+    gitRoots: gitRoots && gitRoots.length > 0 ? gitRoots : null,
   });
 }
 
@@ -268,12 +285,33 @@ export async function saveDailyReport(
   workspaceRoot: string,
   dateLabel: string,
   markdownContent: string,
+  reportKind: 'daily' | 'weekly' = 'daily',
 ): Promise<string> {
   return invoke<string>('daily_save_report', {
     workspaceRoot,
     dateLabel,
     markdownContent,
+    reportKind,
   });
+}
+
+export async function loadSavedDailyReports(
+  workspaceRoot: string,
+  startDate: string,
+  endDate: string,
+): Promise<SavedDailyReportItem[]> {
+  if (!isTauriRuntime || !workspaceRoot) return [];
+  return invoke<SavedDailyReportItem[]>('daily_load_saved_reports', {
+    workspaceRoot,
+    startDate,
+    endDate,
+  });
+}
+
+export async function publishReportToIm(
+  payload: ImPublishPayload,
+): Promise<ImPublishResult> {
+  return invoke<ImPublishResult>('daily_publish_to_im', { payload });
 }
 
 export async function openExtensionFolder(): Promise<string> {

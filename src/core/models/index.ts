@@ -189,7 +189,7 @@ export interface LocalMachineState {
   recentItems: RecentItem[];
 }
 
-export type ConversationSource = 'antigravity' | 'codex' | 'claude' | 'chatgpt';
+export type ConversationSource = 'antigravity' | 'codex' | 'claude' | 'chatgpt' | 'git';
 export type DailyTemplateId = 'project_compact' | 'project_detailed' | 'weekly_review';
 export type DirectGeneratorProviderId =
   | 'codex_cli'
@@ -306,6 +306,34 @@ export interface IncomingDailyReport {
   sourceUrl?: string | null;
   autoSave?: boolean;
   receivedAt: string;
+}
+
+export interface SavedDailyReportItem {
+  fileName: string;
+  filePath: string;
+  dateLabel: string;
+  charCount: number;
+  markdown: string;
+}
+
+export type ImChannelType = 'wecom' | 'wecom_text' | 'feishu' | 'dingtalk' | 'custom';
+
+export interface ImPublishPayload {
+  channel: ImChannelType;
+  webhookUrl: string;
+  secret?: string;
+  title: string;
+  dateLabel: string;
+  markdown: string;
+  plainText: string;
+  customHeadersJson?: string;
+  customBodyTemplate?: string;
+}
+
+export interface ImPublishResult {
+  channel: string;
+  statusCode: number;
+  detail: string;
 }
 
 export interface DailyBridgeInfo {

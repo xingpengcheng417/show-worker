@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  buildWeeklySynthesisPrompt,
+  extractReportTitle,
+  markdownToImPlainText,
+} from '@/core/markdown/imFormatter';
 import type { DailyConversation } from '@/core/models';
 import {
   DEFAULT_EXCLUDED_PROJECTS,
@@ -64,6 +69,16 @@ describe('AI 日报辅助逻辑', () => {
       startDate: '2026-11-28',
       endDate: '2026-12-04',
     });
+    // 2026-12-04 为周五，本周一为 2026-11-30
+    expect(getPresetDateRange('thisWeek', fixedNow)).toEqual({
+      startDate: '2026-11-30',
+      endDate: '2026-12-04',
+    });
+    // 周日（2026-12-06）同样归属 2026-11-30 这一周
+    expect(getPresetDateRange('thisWeek', new Date(2026, 11, 6, 18, 0, 0))).toEqual({
+      startDate: '2026-11-30',
+      endDate: '2026-12-06',
+    });
     expect(formatDateRangeLabel('2026-12-04', '2026-12-04')).toBe('2026-12-04');
     expect(formatDateRangeLabel('2026-11-28', '2026-12-04')).toBe('2026-11-28_2026-12-04');
   });
@@ -112,5 +127,48 @@ describe('AI 日报辅助逻辑', () => {
     expect(
       isNonWorkConversation(personalConv, '通用 / 未归类', DEFAULT_EXCLUDED_PROJECTS, false),
     ).toBe(false);
+  });
+
+  it('将 Markdown 日报转换为干净的办公 IM 汇报纯文本', () => {
+    const sampleMd = `---
+author: dev
+---
+# 工作日报（2026-12-07）
+
+## HES2
+- 优化 **MDM 仪表盘** 慢查询接口，将 \`queryTimeout\` 降至 180ms。
+- 修复 [导出报表](https://example.com) 内存占用过高问题。
+  - 补充游标分页单测
+
+## AMI
+- [x] 完成配对 TMU 自动创建配置开关`;
+
+    expect(extractReportTitle(sampleMd)).toBe('工作日报（2026-12-07）');
+    const plain = markdownToImPlainText(sampleMd);
+    expect(plain).toContain('【工作日报（2026-12-07）】');
+    expect(plain).toContain('▍HES2');
+    expect(plain).toContain('1. 优化 MDM 仪表盘 慢查询接口，将 queryTimeout 降至 180ms。');
+    expect(plain).toContain('2. 修复 导出报表 内存占用过高问题。');
+    expect(plain).toContain('  • 补充游标分页单测');
+    expect(plain).toContain('▍AMI');
+    expect(plain).toContain('☑ 完成配对 TMU 自动创建配置开关');
+    expect(plain).not.toContain('**');
+    expect(plain).not.toContain('`');
+  });
+
+  it('基于历史日报列表构造跨日去重的周报合成 Prompt', () => {
+    const prompt = buildWeeklySynthesisPrompt({
+      dateRangeLabel: '2026-12-01_2026-12-05',
+      reports: [
+        { dateLabel: '2026-12-01', markdown: '# 工作日报（2026-12-01）\n\n## HES2\n- 完成接口改造' },
+        { dateLabel: '2026-12-02', markdown: '# 工作日报（2026-12-02）\n\n## HES2\n- 完成联调压测' },
+      ],
+      customInstruction: '控制在 400 字以内',
+    });
+    expect(prompt).toContain('# 工作周报（2026-12-01_2026-12-05）');
+    expect(prompt).toContain('<daily_reports_archive>');
+    expect(prompt).toContain('### 日报（2026-12-01）');
+    expect(prompt).toContain('### 日报（2026-12-02）');
+    expect(prompt).toContain('控制在 400 字以内');
   });
 });

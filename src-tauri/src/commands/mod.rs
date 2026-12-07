@@ -2,11 +2,13 @@ use crate::daily::bridge::{DailyBridgeInfo, PendingGeminiPrompt};
 use crate::daily::generator::{
     self, DetectedGeneratorProvider, DirectGeneratePayload, DirectGenerateResult,
 };
+use crate::daily::im_webhook::{self, ImPublishPayload, ImPublishResult};
 use crate::daily::quota::{self, AllQuotasSummary};
 use crate::daily::{
     self, BuildDailyPromptPayload, ConversationSource, DailyConversation, DailyPromptResult,
     DailyScanResult,
 };
+use base64::Engine;
 use crate::storage::desktop::DesktopFsAdapter;
 use crate::storage::{
     normalize_path_str, AssetPolicy, DocReadPayload, FileNode, OpenFileContextResult, SearchHit,
@@ -564,10 +566,64 @@ pub fn doc_export_html(
 }
 
 #[tauri::command]
+pub fn doc_export_png(
+    app: tauri::AppHandle,
+    title: String,
+    base64_png: String,
+) -> Result<String, String> {
+    let export_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().document_dir())
+        .map_err(|e| format!("无法获取导出目录: {e}"))?;
+    fs::create_dir_all(&export_dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+
+    let raw_b64 = base64_png
+        .trim()
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or_else(|| base64_png.trim());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|e| format!("解析长图 PNG 数据失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("导出的长图数据为空".to_string());
+    }
+
+    let raw_stem = title.trim().trim_end_matches(".md").trim_end_matches(".markdown");
+    let safe_stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = if safe_stem.trim().is_empty() {
+        "ShowWorker-分享长图"
+    } else {
+        safe_stem.trim()
+    };
+    let out_file = export_dir.join(format!("{stem}-长图.png"));
+    fs::write(&out_file, &bytes).map_err(|e| format!("写入长图 PNG 失败: {e}"))?;
+    Ok(normalize_path_str(&out_file))
+}
+
+#[tauri::command]
+pub fn daily_default_git_roots() -> Vec<String> {
+    daily::git_commits::default_git_scan_roots()
+        .into_iter()
+        .map(|p| normalize_path_str(&p))
+        .collect()
+}
+
+#[tauri::command]
 pub fn daily_scan_conversations(
     start_date: String,
     end_date: String,
     sources: Vec<ConversationSource>,
+    git_roots: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<DailyScanResult, String> {
     let store_path = state
@@ -575,7 +631,13 @@ pub fn daily_scan_conversations(
         .lock()
         .map(|rt| rt.gpt_store_path.clone())
         .map_err(|_| "无法访问日报服务状态".to_string())?;
-    daily::scan_all_sources(&start_date, &end_date, &sources, &store_path)
+    daily::scan_all_sources(
+        &start_date,
+        &end_date,
+        &sources,
+        &store_path,
+        git_roots.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -713,22 +775,107 @@ pub async fn daily_generate_report(
     generator::generate_daily_report(payload).await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedDailyReportItem {
+    pub file_name: String,
+    pub file_path: String,
+    pub date_label: String,
+    pub char_count: usize,
+    pub markdown: String,
+}
+
+#[tauri::command]
+pub fn daily_load_saved_reports(
+    workspace_root: String,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<SavedDailyReportItem>, String> {
+    let (start, end) = daily::parse_date_range(&start_date, &end_date)?;
+    let daily_dir = PathBuf::from(&workspace_root).join("daily");
+    if !daily_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let entries = fs::read_dir(&daily_dir).map_err(|e| format!("读取 daily 目录失败: {e}"))?;
+    let mut items: Vec<SavedDailyReportItem> = Vec::new();
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".md") || fname.contains("周报") {
+            continue;
+        }
+        // 匹配形如 2026-12-04-日报.md 的前 10 位日期前缀
+        if fname.len() < 10 {
+            continue;
+        }
+        let date_prefix = &fname[..10];
+        let Ok(file_date) = chrono::NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d") else {
+            continue;
+        };
+        if file_date < start || file_date > end {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        items.push(SavedDailyReportItem {
+            file_name: fname.to_string(),
+            file_path: normalize_path_str(&p),
+            date_label: date_prefix.to_string(),
+            char_count: trimmed.chars().count(),
+            markdown: trimmed,
+        });
+    }
+
+    items.sort_by(|a, b| a.date_label.cmp(&b.date_label));
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn daily_publish_to_im(payload: ImPublishPayload) -> Result<ImPublishResult, String> {
+    im_webhook::publish_report_to_im(payload).await
+}
+
 #[tauri::command]
 pub fn daily_save_report(
     workspace_root: String,
     date_label: String,
     markdown_content: String,
+    report_kind: Option<String>,
 ) -> Result<String, String> {
     let trimmed = markdown_content.trim();
     if trimmed.is_empty() {
-        return Err("日报内容不能为空".to_string());
+        return Err("报告内容不能为空".to_string());
     }
     let root = PathBuf::from(&workspace_root);
     if !root.is_dir() {
         return Err(format!("工作区目录不存在: {workspace_root}"));
     }
-    let daily_dir = root.join("daily");
-    fs::create_dir_all(&daily_dir).map_err(|e| format!("创建 daily 目录失败: {e}"))?;
+
+    let is_weekly = report_kind
+        .as_deref()
+        .map(|k| k.trim().eq_ignore_ascii_case("weekly"))
+        .unwrap_or(false);
+    let (sub_folder, suffix) = if is_weekly {
+        ("weekly", "周报")
+    } else {
+        ("daily", "日报")
+    };
+
+    let target_dir = root.join(sub_folder);
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("创建 {sub_folder} 目录失败: {e}"))?;
 
     let safe_label: String = date_label
         .trim()
@@ -746,9 +893,9 @@ pub fn daily_save_report(
     } else {
         safe_label
     };
-    let out_file = daily_dir.join(format!("{base_name}-日报.md"));
+    let out_file = target_dir.join(format!("{base_name}-{suffix}.md"));
     fs::write(&out_file, format!("{trimmed}\n").as_bytes())
-        .map_err(|e| format!("保存日报文件失败: {e}"))?;
+        .map_err(|e| format!("保存{suffix}文件失败: {e}"))?;
     Ok(normalize_path_str(&out_file))
 }
 

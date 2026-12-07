@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  CalendarRange,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,15 +11,18 @@ import {
   EyeOff,
   FolderOpen,
   Gauge,
+  GitBranch,
   Loader2,
   Pencil,
   Plug,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sparkles,
   X,
   Zap,
 } from 'lucide-react';
+import { buildWeeklySynthesisPrompt } from '@/core/markdown/imFormatter';
 import type {
   AllQuotasSummary,
   ConversationSource,
@@ -31,6 +35,7 @@ import type {
   DirectGeneratorProviderId,
   IncomingDailyReport,
   ProviderQuotaInfo,
+  SavedDailyReportItem,
   SourceScanStat,
 } from '@/core/models';
 import {
@@ -42,9 +47,11 @@ import {
   generateDailyReportDirect,
   getDailyBridgeInfo,
   getDailyQuotas,
+  getDefaultGitRoots,
   getPresetDateRange,
   groupConversationsByProject,
   isNonWorkConversation,
+  loadSavedDailyReports,
   openExtensionFolder,
   openWebTargetFallback,
   queueWebPrompt,
@@ -52,12 +59,14 @@ import {
   scanDailyConversations,
   type DatePreset,
 } from '@/services/daily/dailyService';
+import { copyAsImPlainText } from '@/services/export/exportService';
 
 const REDACTION_PREFS_KEY = 'showworker:daily-redaction:v1';
 const PROJECT_OVERRIDES_KEY = 'showworker:daily-project-overrides:v1';
 const GENERATOR_PREFS_KEY = 'showworker:daily-generator-prefs:v2';
 const EXCLUDED_PROJECTS_KEY = 'showworker:daily-excluded-projects:v1';
 const FILTER_NONWORK_KEY = 'showworker:daily-filter-nonwork:v1';
+const GIT_ROOTS_KEY = 'showworker:daily-git-roots:v1';
 
 type UnifiedGeneratorMode = 'web_gemini' | 'web_chatgpt' | DirectGeneratorProviderId;
 
@@ -91,6 +100,7 @@ interface DailyReportModalProps {
   onClose: () => void;
   onClearIncomingReport: () => void;
   onSavedReport: (filePath: string) => Promise<void>;
+  onOpenImPublish: (markdown: string, dateLabel: string, isWeekly?: boolean) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -102,7 +112,12 @@ const DEFAULT_REDACTION: DailyRedactionConfig = {
   customKeywords: [],
 };
 
-const PRIMARY_SOURCES: ConversationSource[] = ['antigravity', 'codex', 'claude'];
+const PRIMARY_SOURCES: Array<'antigravity' | 'codex' | 'claude' | 'git'> = [
+  'antigravity',
+  'codex',
+  'claude',
+  'git',
+];
 
 function loadSavedRedaction(): DailyRedactionConfig {
   try {
@@ -155,6 +170,19 @@ function loadFilterNonWorkTopics(): boolean {
   }
 }
 
+function loadSavedGitRoots(): string[] | null {
+  try {
+    const raw = localStorage.getItem(GIT_ROOTS_KEY);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.map((v) => String(v).trim()).filter(Boolean)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function sourceBadgeStyle(source: ConversationSource): { label: string; bg: string; color: string } {
   if (source === 'antigravity') {
     return { label: 'Antigravity', bg: 'rgba(37, 99, 235, 0.14)', color: '#2563eb' };
@@ -164,6 +192,9 @@ function sourceBadgeStyle(source: ConversationSource): { label: string; bg: stri
   }
   if (source === 'claude') {
     return { label: 'Claude', bg: 'rgba(217, 119, 6, 0.14)', color: '#d97706' };
+  }
+  if (source === 'git') {
+    return { label: 'Git 提交', bg: 'rgba(16, 185, 129, 0.14)', color: '#059669' };
   }
   return { label: 'ChatGPT', bg: 'rgba(16, 163, 127, 0.14)', color: '#0f9d76' };
 }
@@ -308,17 +339,32 @@ export function DailyReportModal({
   onClose,
   onClearIncomingReport,
   onSavedReport,
+  onOpenImPublish,
   onNotify,
 }: DailyReportModalProps) {
   const initialToday = useMemo(() => getPresetDateRange('today'), []);
   const [startDate, setStartDate] = useState(initialToday.startDate);
   const [endDate, setEndDate] = useState(initialToday.endDate);
   const [activePreset, setActivePreset] = useState<DatePreset | 'custom'>('today');
-  const [enabledSources, setEnabledSources] = useState<Record<'antigravity' | 'codex' | 'claude', boolean>>({
+  const [enabledSources, setEnabledSources] = useState<
+    Record<'antigravity' | 'codex' | 'claude' | 'git', boolean>
+  >({
     antigravity: true,
     codex: true,
     claude: true,
+    git: true,
   });
+  const [gitRoots, setGitRoots] = useState<string[]>(() => loadSavedGitRoots() ?? []);
+  const [gitRootsLoaded, setGitRootsLoaded] = useState<boolean>(() => loadSavedGitRoots() !== null);
+  const [showGitRootsPanel, setShowGitRootsPanel] = useState(false);
+  const [newGitRootInput, setNewGitRootInput] = useState('');
+
+  const [reportMode, setReportMode] = useState<'daily_from_sources' | 'weekly_from_saved'>(
+    'daily_from_sources',
+  );
+  const [savedReports, setSavedReports] = useState<SavedDailyReportItem[]>([]);
+  const [selectedSavedPaths, setSelectedSavedPaths] = useState<Set<string>>(new Set());
+  const [loadingSavedReports, setLoadingSavedReports] = useState(false);
 
   const [scanning, setScanning] = useState(false);
   const [conversations, setConversations] = useState<DailyConversation[]>([]);
@@ -385,8 +431,19 @@ export function DailyReportModal({
     if (enabledSources.antigravity) out.push('antigravity');
     if (enabledSources.codex) out.push('codex');
     if (enabledSources.claude) out.push('claude');
+    if (enabledSources.git) out.push('git');
     return out;
   }, [enabledSources]);
+
+  const selectedSavedReportItems = useMemo(
+    () => savedReports.filter((r) => selectedSavedPaths.has(r.filePath)),
+    [savedReports, selectedSavedPaths],
+  );
+
+  const isWeeklyOutput =
+    reportMode === 'weekly_from_saved' || templateId === 'weekly_review';
+  const reportKindLabel = isWeeklyOutput ? '周报' : '日报';
+  const reportFolderLabel = isWeeklyOutput ? 'weekly' : 'daily';
 
   const groupedProjects = useMemo(
     () => groupConversationsByProject(conversations, projectOverrides),
@@ -530,6 +587,11 @@ export function DailyReportModal({
     return list;
   }, [groupedProjects, selectedIds]);
 
+  const hasSelectedMaterial =
+    reportMode === 'weekly_from_saved'
+      ? selectedSavedReportItems.length > 0
+      : selectedConversations.length > 0;
+
   const updateGenPrefs = (patch: Partial<GeneratorPrefs>) => {
     setGenPrefs((prev) => {
       const next = { ...prev, ...patch };
@@ -572,7 +634,7 @@ export function DailyReportModal({
     }
     setScanning(true);
     try {
-      const res = await scanDailyConversations(startDate, endDate, activeSourceList);
+      const res = await scanDailyConversations(startDate, endDate, activeSourceList, gitRoots);
       setConversations(res.conversations);
       setScanStats(res.stats);
       const {
@@ -592,14 +654,58 @@ export function DailyReportModal({
     } finally {
       setScanning(false);
     }
-  }, [activeSourceList, endDate, onNotify, startDate]);
+  }, [activeSourceList, endDate, gitRoots, onNotify, startDate]);
+
+  const runLoadSavedReports = useCallback(async () => {
+    if (!workspaceRoot) {
+      setSavedReports([]);
+      setSelectedSavedPaths(new Set());
+      return;
+    }
+    setLoadingSavedReports(true);
+    try {
+      const items = await loadSavedDailyReports(workspaceRoot, startDate, endDate);
+      setSavedReports(items);
+      setSelectedSavedPaths(new Set(items.map((i) => i.filePath)));
+    } catch (err) {
+      onNotify(`读取历史日报失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoadingSavedReports(false);
+    }
+  }, [endDate, onNotify, startDate, workspaceRoot]);
+
+  useEffect(() => {
+    if (!open || gitRootsLoaded) return;
+    setGitRootsLoaded(true);
+    void getDefaultGitRoots()
+      .then((defaults) => {
+        if (defaults.length > 0) {
+          setGitRoots(defaults);
+        }
+      })
+      .catch(() => {
+        // ignore in web preview
+      });
+  }, [open, gitRootsLoaded]);
 
   useEffect(() => {
     if (!open) return;
     void refreshBridgeAndProviders();
     void refreshQuotas();
-    void runScan();
-  }, [open, runScan, refreshBridgeAndProviders, refreshQuotas, gptSyncVersion]);
+    if (reportMode === 'weekly_from_saved') {
+      void runLoadSavedReports();
+    } else {
+      void runScan();
+    }
+  }, [
+    open,
+    reportMode,
+    runScan,
+    runLoadSavedReports,
+    refreshBridgeAndProviders,
+    refreshQuotas,
+    gptSyncVersion,
+  ]);
 
   useEffect(() => {
     if (!incomingReport || incomingReport.id === lastHandledReportId) return;
@@ -611,12 +717,13 @@ export function DailyReportModal({
 
     if ((incomingReport.autoSave || genPrefs.autoSaveAfterGenerate) && workspaceRoot) {
       const targetLabel = incomingReport.dateLabel || dateLabel;
+      const kind = isWeeklyOutput ? 'weekly' : 'daily';
       setSavingReport(true);
-      void saveDailyReport(workspaceRoot, targetLabel, incomingReport.markdown)
+      void saveDailyReport(workspaceRoot, targetLabel, incomingReport.markdown, kind)
         .then(async (savedPath) => {
           onClearIncomingReport();
           await onSavedReport(savedPath);
-          onNotify(`已自动接收并打开今日日报：daily/${targetLabel}-日报.md`);
+          onNotify(`已自动接收并打开：${reportFolderLabel}/${targetLabel}-${reportKindLabel}.md`);
           onClose();
         })
         .catch((err) => {
@@ -630,6 +737,9 @@ export function DailyReportModal({
     genPrefs.autoSaveAfterGenerate,
     workspaceRoot,
     dateLabel,
+    isWeeklyOutput,
+    reportFolderLabel,
+    reportKindLabel,
     onClearIncomingReport,
     onSavedReport,
     onNotify,
@@ -638,6 +748,32 @@ export function DailyReportModal({
 
   useEffect(() => {
     if (!open) return;
+    if (reportMode === 'weekly_from_saved') {
+      if (selectedSavedReportItems.length === 0) {
+        setPromptResult(null);
+        setPromptText('');
+        setBuildingPrompt(false);
+        return;
+      }
+      const weeklyPrompt = buildWeeklySynthesisPrompt({
+        dateRangeLabel: dateLabel,
+        reports: selectedSavedReportItems,
+        customInstruction,
+      });
+      setPromptResult({
+        prompt: weeklyPrompt,
+        charCount: weeklyPrompt.length,
+        projectCount: selectedSavedReportItems.length,
+        conversationCount: selectedSavedReportItems.length,
+        totalRedactions: 0,
+        redactionBreakdown: [],
+        truncated: false,
+      });
+      setPromptText(weeklyPrompt);
+      setBuildingPrompt(false);
+      return;
+    }
+
     let cancelled = false;
     setBuildingPrompt(true);
     const timer = setTimeout(() => {
@@ -670,6 +806,8 @@ export function DailyReportModal({
     };
   }, [
     open,
+    reportMode,
+    selectedSavedReportItems,
     dateLabel,
     templateId,
     maxChars,
@@ -735,9 +873,92 @@ export function DailyReportModal({
     }
   };
 
+  const saveGitRoots = (next: string[]) => {
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of next) {
+      const cleaned = raw.trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        deduped.push(cleaned);
+      }
+    }
+    setGitRoots(deduped);
+    localStorage.setItem(GIT_ROOTS_KEY, JSON.stringify(deduped));
+  };
+
+  const handleAddGitRoot = () => {
+    const trimmed = newGitRootInput.trim();
+    if (!trimmed) return;
+    saveGitRoots([...gitRoots, trimmed]);
+    setNewGitRootInput('');
+  };
+
+  const handleRemoveGitRoot = (target: string) => {
+    saveGitRoots(gitRoots.filter((r) => r.toLowerCase() !== target.toLowerCase()));
+  };
+
+  const handleResetGitRoots = async () => {
+    try {
+      const defaults = await getDefaultGitRoots();
+      setGitRoots(defaults);
+      localStorage.removeItem(GIT_ROOTS_KEY);
+      onNotify(
+        defaults.length > 0
+          ? `已恢复默认 Git 扫描目录：${defaults.join('、')}`
+          : '未自动探测到常用代码根目录，请手动添加目录路径',
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleWeeklyMode = () => {
+    if (reportMode === 'weekly_from_saved') {
+      setReportMode('daily_from_sources');
+      return;
+    }
+    if (!workspaceRoot) {
+      onNotify('请先在主界面打开保存日报的工作区文件夹，再汇总已有日报合周报');
+      return;
+    }
+    if (startDate === endDate) {
+      const week = getPresetDateRange('thisWeek');
+      setActivePreset('thisWeek');
+      setStartDate(week.startDate);
+      setEndDate(week.endDate);
+    }
+    setReportMode('weekly_from_saved');
+  };
+
+  const toggleSavedReport = (filePath: string) => {
+    setSelectedSavedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(filePath)) next.delete(filePath);
+      else next.add(filePath);
+      return next;
+    });
+  };
+
+  const handleCopyImPlainDraft = async () => {
+    if (!reportDraft.trim()) return;
+    try {
+      const { charCount } = await copyAsImPlainText(reportDraft);
+      onNotify(`已复制 IM 汇报纯文本（${charCount} 字），可直接粘贴到微信 / 企微 / 飞书`);
+    } catch (err) {
+      onNotify(`复制失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleOneClickGenerate = async () => {
-    if (!promptText.trim() || selectedConversations.length === 0) {
-      onNotify('请先在左侧勾选至少一条工作对话记录');
+    if (!promptText.trim() || !hasSelectedMaterial) {
+      onNotify(
+        reportMode === 'weekly_from_saved'
+          ? '请先在左侧勾选至少一篇历史日报'
+          : '请先在左侧勾选至少一条工作对话或 Git 提交记录',
+      );
       return;
     }
 
@@ -781,13 +1002,22 @@ export function DailyReportModal({
       setRightTab('report');
 
       if (genPrefs.autoSaveAfterGenerate && workspaceRoot) {
-        const savedPath = await saveDailyReport(workspaceRoot, dateLabel, res.markdown);
+        const savedPath = await saveDailyReport(
+          workspaceRoot,
+          dateLabel,
+          res.markdown,
+          isWeeklyOutput ? 'weekly' : 'daily',
+        );
         onClearIncomingReport();
         await onSavedReport(savedPath);
-        onNotify(`已由 ${providerLabel} 生成并打开：daily/${dateLabel}-日报.md（${sec}s）`);
+        onNotify(
+          `已由 ${providerLabel} 生成并打开：${reportFolderLabel}/${dateLabel}-${reportKindLabel}.md（${sec}s）`,
+        );
         onClose();
       } else {
-        onNotify(`已由 ${providerLabel} 自动生成并回填日报（耗时 ${sec}s），核对后点保存即可`);
+        onNotify(
+          `已由 ${providerLabel} 自动生成并回填${reportKindLabel}（耗时 ${sec}s），核对后点保存即可`,
+        );
       }
       void refreshQuotas();
     } catch (err) {
@@ -798,8 +1028,12 @@ export function DailyReportModal({
   };
 
   const handleSendToWeb = async (target: 'gemini' | 'chatgpt', autoReturn = true) => {
-    if (!promptText.trim() || selectedConversations.length === 0) {
-      onNotify('请先在左侧勾选至少一条工作对话记录');
+    if (!promptText.trim() || !hasSelectedMaterial) {
+      onNotify(
+        reportMode === 'weekly_from_saved'
+          ? '请先在左侧勾选至少一篇历史日报'
+          : '请先在左侧勾选至少一条工作对话或 Git 提交记录',
+      );
       return;
     }
     const label = target === 'chatgpt' ? 'ChatGPT' : 'Gemini';
@@ -871,18 +1105,23 @@ export function DailyReportModal({
       return;
     }
     if (!reportDraft.trim()) {
-      onNotify('请先生成或粘贴日报 Markdown 内容');
+      onNotify(`请先生成或粘贴${reportKindLabel} Markdown 内容`);
       return;
     }
     setSavingReport(true);
     try {
-      const savedPath = await saveDailyReport(workspaceRoot, dateLabel, reportDraft);
+      const savedPath = await saveDailyReport(
+        workspaceRoot,
+        dateLabel,
+        reportDraft,
+        isWeeklyOutput ? 'weekly' : 'daily',
+      );
       onClearIncomingReport();
       await onSavedReport(savedPath);
-      onNotify(`日报已保存并打开：daily/${dateLabel}-日报.md`);
+      onNotify(`${reportKindLabel}已保存并打开：${reportFolderLabel}/${dateLabel}-${reportKindLabel}.md`);
       onClose();
     } catch (err) {
-      onNotify(`保存日报失败：${err instanceof Error ? err.message : String(err)}`);
+      onNotify(`保存${reportKindLabel}失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSavingReport(false);
     }
@@ -944,9 +1183,9 @@ export function DailyReportModal({
               <Sparkles className="w-4 h-4" />
             </span>
             <div>
-              <div className="font-semibold text-sm leading-tight">AI 日报工作台</div>
+              <div className="font-semibold text-sm leading-tight">AI 日报与周报工作台</div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Antigravity / Codex / Claude 对话拉取 · 三端额度监测 · 一键本地直出日报并自动回填
+                AI 对话 + 本地 Git 提交联动 · 已有日报一键合周报 · 办公 IM 与日报系统一键投递
               </div>
             </div>
           </div>
@@ -1090,6 +1329,7 @@ export function DailyReportModal({
               [
                 ['today', '今天'],
                 ['yesterday', '昨天'],
+                ['thisWeek', '本周'],
                 ['last7days', '近 7 天'],
               ] as [DatePreset, string][]
             ).map(([preset, label]) => (
@@ -1141,59 +1381,276 @@ export function DailyReportModal({
                 color: 'var(--text-primary)',
               }}
             />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {PRIMARY_SOURCES.map((src) => {
-              const key = src as 'antigravity' | 'codex' | 'claude';
-              const badge = sourceBadgeStyle(src);
-              const active = enabledSources[key];
-              return (
-                <button
-                  key={src}
-                  type="button"
-                  onClick={() =>
-                    setEnabledSources((prev) => ({ ...prev, [key]: !prev[key] }))
-                  }
-                  className="px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer flex items-center gap-1.5"
-                  style={
-                    active
-                      ? { backgroundColor: badge.bg, borderColor: badge.color, color: badge.color }
-                      : { borderColor: 'var(--border-subtle)', color: 'var(--text-muted)', opacity: 0.65 }
-                  }
-                >
-                  <span>{badge.label}</span>
-                  <span className="font-editor-mono">{statCount(src)}</span>
-                </button>
-              );
-            })}
 
             <button
               type="button"
-              onClick={() => void runScan()}
-              disabled={scanning}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-50"
-              style={{ borderColor: 'var(--border-subtle)' }}
+              onClick={handleToggleWeeklyMode}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md border font-medium cursor-pointer hover:opacity-85"
+              style={
+                reportMode === 'weekly_from_saved'
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-primary)',
+                      color: 'var(--accent-primary)',
+                    }
+                  : { borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }
+              }
+              title="读取工作区 daily/ 目录下已保存的日报直接合并提炼周报，无需重扫海量原始对话"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
-              <span>{scanning ? '拉取中...' : '刷新拉取'}</span>
+              <CalendarRange className="w-3.5 h-3.5" />
+              <span>
+                {reportMode === 'weekly_from_saved' ? '← 返回对话/Git采集' : '汇总已有日报合周报'}
+              </span>
             </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {reportMode === 'daily_from_sources' ? (
+              <>
+                {PRIMARY_SOURCES.map((src) => {
+                  const badge = sourceBadgeStyle(src);
+                  const active = enabledSources[src];
+                  return (
+                    <button
+                      key={src}
+                      type="button"
+                      onClick={() =>
+                        setEnabledSources((prev) => ({ ...prev, [src]: !prev[src] }))
+                      }
+                      className="px-2.5 py-1 rounded-full border text-[11px] font-medium cursor-pointer flex items-center gap-1.5"
+                      style={
+                        active
+                          ? { backgroundColor: badge.bg, borderColor: badge.color, color: badge.color }
+                          : { borderColor: 'var(--border-subtle)', color: 'var(--text-muted)', opacity: 0.65 }
+                      }
+                    >
+                      <span>{badge.label}</span>
+                      <span className="font-editor-mono">{statCount(src)}</span>
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={() => setShowGitRootsPanel((v) => !v)}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] cursor-pointer hover:opacity-85"
+                  style={{
+                    borderColor: showGitRootsPanel ? '#059669' : 'var(--border-subtle)',
+                    color: showGitRootsPanel ? '#059669' : 'var(--text-muted)',
+                  }}
+                  title="查看或自定义本地 Git 仓库扫描根目录（仅采集本人 git config 邮箱/姓名的提交）"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  <span>Git 目录({gitRoots.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void runScan()}
+                  disabled={scanning}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-50"
+                  style={{ borderColor: 'var(--border-subtle)' }}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                  <span>{scanning ? '拉取中...' : '刷新拉取'}</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void runLoadSavedReports()}
+                disabled={loadingSavedReports}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-50"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingSavedReports ? 'animate-spin' : ''}`} />
+                <span>{loadingSavedReports ? '读取中...' : '刷新历史日报'}</span>
+              </button>
+            )}
           </div>
         </div>
 
+        {/* 本地 Git 扫描根目录配置条 */}
+        {showGitRootsPanel && reportMode === 'daily_from_sources' && (
+          <div
+            className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-code)' }}
+          >
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="font-medium shrink-0">Git 扫描根目录（仅采集本人提交）：</span>
+              {gitRoots.length === 0 ? (
+                <span style={{ color: 'var(--text-muted)' }}>未配置目录</span>
+              ) : (
+                gitRoots.map((root) => (
+                  <span
+                    key={root}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-editor-mono text-[10px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-canvas)',
+                    }}
+                  >
+                    <span>{root}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveGitRoot(root)}
+                      className="hover:text-red-500 cursor-pointer"
+                      title={`移除 ${root}`}
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newGitRootInput}
+                onChange={(e) => setNewGitRootInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAddGitRoot();
+                }}
+                placeholder="添加代码根目录，如 D:\project"
+                className="w-48 px-2 py-0.5 rounded border font-editor-mono text-[11px]"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              />
+              <button
+                type="button"
+                onClick={handleAddGitRoot}
+                className="px-2 py-0.5 rounded border cursor-pointer hover:opacity-85"
+                style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+              >
+                添加
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetGitRoots()}
+                className="px-2 py-0.5 rounded border cursor-pointer hover:opacity-85"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+              >
+                恢复默认
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 主体左右分栏 */}
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
-          {/* 左侧：按项目分组的对话素材列表 */}
+          {/* 左侧：按项目分组的对话/Git素材列表 或 历史日报列表 */}
           <section
             className="lg:col-span-5 border-b lg:border-b-0 lg:border-r flex flex-col min-h-0"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
+            {reportMode === 'weekly_from_saved' ? (
+              <>
+                <div
+                  className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
+                >
+                  <span className="font-semibold">
+                    已有日报（已选 {selectedSavedReportItems.length}/{savedReports.length} 篇）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSavedPaths(new Set(savedReports.map((r) => r.filePath)))}
+                      className="underline cursor-pointer"
+                      style={{ color: 'var(--accent-primary)' }}
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSavedPaths(new Set())}
+                      className="underline cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto thin-scroll p-3 space-y-2.5">
+                  {savedReports.length === 0 ? (
+                    <div
+                      className="rounded-xl border border-dashed p-5 text-center space-y-2"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                    >
+                      <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                        在所选范围（{dateLabel}）的 daily/ 目录下未找到已保存的日报
+                      </p>
+                      <p>
+                        可点击上方「本周」或「近 7 天」扩大范围，或切回「返回对话/Git采集」直接用周报模板生成。
+                      </p>
+                    </div>
+                  ) : (
+                    savedReports.map((item) => {
+                      const checked = selectedSavedPaths.has(item.filePath);
+                      return (
+                        <label
+                          key={item.filePath}
+                          className="block rounded-xl border p-3 cursor-pointer space-y-1.5"
+                          style={{
+                            borderColor: checked ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                            backgroundColor: checked ? 'var(--bg-canvas)' : 'transparent',
+                            opacity: checked ? 1 : 0.65,
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleSavedReport(item.filePath)}
+                                className="accent-blue-600 cursor-pointer shrink-0"
+                              />
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold font-editor-mono shrink-0"
+                                style={{
+                                  backgroundColor: 'var(--accent-soft)',
+                                  color: 'var(--accent-primary)',
+                                }}
+                              >
+                                {item.dateLabel}
+                              </span>
+                              <span className="font-medium truncate">{item.fileName}</span>
+                            </div>
+                            <span
+                              className="text-[10px] font-editor-mono shrink-0"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {item.charCount} 字
+                            </span>
+                          </div>
+                          <div
+                            className="text-[11px] line-clamp-2 leading-relaxed pl-5"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {item.markdown
+                              .replace(/^#\s+.*$/gm, '')
+                              .replace(/\s+/g, ' ')
+                              .trim()
+                              .slice(0, 120) || '（无摘要预览）'}
+                          </div>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
             <div
               className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
             >
               <span className="font-semibold">
-                工作对话（已选 {selectedIds.size}/{workConversationIds.length}）
+                工作记录（已选 {selectedIds.size}/{workConversationIds.length}）
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -1528,6 +1985,8 @@ export function DailyReportModal({
                 )}
               </div>
             </div>
+              </>
+            )}
           </section>
 
           {/* 右侧：极简一键生成 + 脱敏预览 + 日报结果 */}
@@ -1674,11 +2133,18 @@ export function DailyReportModal({
               <>
                 <div className="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
                   <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
-                    <span>
-                      <strong>{promptResult?.projectCount ?? 0}</strong> 个项目 ·{' '}
-                      <strong>{promptResult?.conversationCount ?? 0}</strong> 条会话 ·{' '}
-                      <strong className="font-editor-mono">{promptText.length}</strong> 字
-                    </span>
+                    {reportMode === 'weekly_from_saved' ? (
+                      <span>
+                        已汇总 <strong>{selectedSavedReportItems.length}</strong> 篇历史日报 ·{' '}
+                        <strong className="font-editor-mono">{promptText.length}</strong> 字（跨日同事项自动去重合并）
+                      </span>
+                    ) : (
+                      <span>
+                        <strong>{promptResult?.projectCount ?? 0}</strong> 个项目 ·{' '}
+                        <strong>{promptResult?.conversationCount ?? 0}</strong> 条记录 ·{' '}
+                        <strong className="font-editor-mono">{promptText.length}</strong> 字
+                      </span>
+                    )}
                     {buildingPrompt && <span>更新中...</span>}
                   </div>
                   {promptResult && promptResult.totalRedactions > 0 && (
@@ -1802,7 +2268,7 @@ export function DailyReportModal({
                         onClick={() => void handleOneClickGenerate()}
                         disabled={
                           generatingDirect ||
-                          selectedConversations.length === 0 ||
+                          !hasSelectedMaterial ||
                           !promptText.trim() ||
                           (selectedProviderMeta && !selectedProviderMeta.available)
                         }
@@ -1815,7 +2281,7 @@ export function DailyReportModal({
                         {generatingDirect ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>正在生成日报...</span>
+                            <span>正在生成{reportKindLabel}...</span>
                           </>
                         ) : waitingWebTarget ? (
                           <>
@@ -1827,7 +2293,7 @@ export function DailyReportModal({
                         ) : (
                           <>
                             <Zap className="w-3.5 h-3.5" />
-                            <span>一键生成并自动回填</span>
+                            <span>一键生成{reportKindLabel}并自动回填</span>
                           </>
                         )}
                       </button>
@@ -1918,7 +2384,7 @@ export function DailyReportModal({
                       <button
                         type="button"
                         onClick={() => void handleSendToWeb('chatgpt', autoSubmitWeb)}
-                        disabled={selectedConversations.length === 0 || !promptText.trim()}
+                        disabled={!hasSelectedMaterial || !promptText.trim()}
                         className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
                         style={{ borderColor: '#10a37f', color: '#0f9d76', backgroundColor: 'rgba(16, 163, 127, 0.08)' }}
                       >
@@ -1928,7 +2394,7 @@ export function DailyReportModal({
                       <button
                         type="button"
                         onClick={() => void handleSendToWeb('gemini', autoSubmitWeb)}
-                        disabled={selectedConversations.length === 0 || !promptText.trim()}
+                        disabled={!hasSelectedMaterial || !promptText.trim()}
                         className="flex items-center gap-1 px-2.5 py-1 rounded-md border cursor-pointer hover:opacity-85 disabled:opacity-40"
                         style={{ borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)', backgroundColor: 'var(--accent-soft)' }}
                       >
@@ -1973,19 +2439,45 @@ export function DailyReportModal({
                 </div>
 
                 <div
-                  className="px-4 py-3 border-t flex items-center justify-between gap-2 shrink-0"
+                  className="px-4 py-3 border-t flex flex-wrap items-center justify-between gap-2 shrink-0"
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
                 >
                   <span className="text-[11px] font-editor-mono truncate" style={{ color: 'var(--text-muted)' }}>
-                    保存位置：daily/{dateLabel}-日报.md
+                    保存位置：{reportFolderLabel}/{dateLabel}-{reportKindLabel}.md
                   </span>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyImPlainDraft()}
+                      disabled={!reportDraft.trim()}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                      title="转换为干净编号汇报纯文本，适合直接粘贴微信/企微/飞书"
+                    >
+                      <ClipboardCopy className="w-3.5 h-3.5" />
+                      <span>复制 IM 纯文本</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenImPublish(reportDraft, dateLabel, isWeeklyOutput)}
+                      disabled={!reportDraft.trim()}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                      style={{
+                        borderColor: 'var(--accent-primary)',
+                        color: 'var(--accent-primary)',
+                        backgroundColor: 'var(--accent-soft)',
+                      }}
+                      title="一键投递到企业微信 / 飞书卡片 / 钉钉 / 自定义日报接口"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>投递到 IM / 日报系统</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleOneClickGenerate()}
-                      disabled={generatingDirect || selectedConversations.length === 0}
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
+                      disabled={generatingDirect || !hasSelectedMaterial}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85 disabled:opacity-40"
                       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${generatingDirect ? 'animate-spin' : ''}`} />
@@ -1995,14 +2487,18 @@ export function DailyReportModal({
                       type="button"
                       onClick={() => void handleSaveReport()}
                       disabled={savingReport || !reportDraft.trim()}
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 disabled:opacity-40"
+                      className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-medium cursor-pointer hover:opacity-90 disabled:opacity-40"
                       style={{
                         backgroundColor: 'var(--accent-primary)',
                         color: 'var(--accent-fg)',
                       }}
                     >
                       <Check className="w-3.5 h-3.5" />
-                      <span>{savingReport ? '保存中...' : '保存为今日日报并打开'}</span>
+                      <span>
+                        {savingReport
+                          ? '保存中...'
+                          : `保存为${isWeeklyOutput ? '本周周报' : '今日日报'}并打开`}
+                      </span>
                     </button>
                   </div>
                 </div>

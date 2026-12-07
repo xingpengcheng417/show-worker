@@ -1,15 +1,24 @@
+import { useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ClipboardCopy,
   Code2,
   Download,
   Eye,
+  FileSpreadsheet,
+  FileText,
   Focus,
   FolderOpen,
+  Image as ImageIcon,
   Info,
   Maximize2,
   Minus,
   PanelLeft,
   Plus,
+  Printer,
   Save,
+  Send,
+  Share2,
   Sparkles,
   Type,
   X,
@@ -30,7 +39,12 @@ interface TitleBarProps {
   onToggleSlashMenu: () => void;
   onToggleViewMode: () => void;
   onSave: () => void;
+  onCopyImPlain: () => void;
+  onCopyRich: () => void;
+  onExportPdf: () => void;
+  onExportPng: () => void;
   onExportHtml: () => void;
+  onOpenImPublish: () => void;
   onToggleFocus: () => void;
   onToggleTypewriter: () => void;
   onChangeTheme: (theme: ThemeId) => void;
@@ -50,7 +64,12 @@ export function TitleBar({
   onToggleSlashMenu,
   onToggleViewMode,
   onSave,
+  onCopyImPlain,
+  onCopyRich,
+  onExportPdf,
+  onExportPng,
   onExportHtml,
+  onOpenImPublish,
   onToggleFocus,
   onToggleTypewriter,
   onChangeTheme,
@@ -59,11 +78,31 @@ export function TitleBar({
 }: TitleBarProps) {
   const isApple = isApplePlatform(platform);
   const isWindows = platform === 'windows' || platform === 'web';
+  const [shareMenuOpen, setShareMenuOpen] = useState(false);
+  const shareMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!shareMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (shareMenuRef.current && !shareMenuRef.current.contains(e.target as Node)) {
+        setShareMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShareMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [shareMenuOpen]);
 
   return (
     <header
       data-tauri-drag-region
-      className="h-10 shrink-0 px-3 flex items-center justify-between border-b select-none gap-2"
+      className="h-10 shrink-0 px-3 flex items-center justify-between border-b select-none gap-2 no-print"
       style={{
         backgroundColor: 'var(--bg-sidebar)',
         borderColor: 'var(--border-subtle)',
@@ -199,13 +238,140 @@ export function TitleBar({
 
             <button
               type="button"
-              onClick={onExportHtml}
-              className="hidden md:flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer hover:opacity-80"
-              style={{ color: 'var(--text-muted)' }}
-              title="导出 HTML"
+              onClick={onOpenImPublish}
+              className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border cursor-pointer hover:opacity-85"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+                backgroundColor: 'var(--bg-canvas)',
+              }}
+              title="一键投递当前文档到企业微信 / 飞书 / 钉钉 / 日报系统"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Send className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+              <span className="hidden lg:inline">投递</span>
             </button>
+
+            <div ref={shareMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShareMenuOpen((v) => !v)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-xs border cursor-pointer hover:opacity-85"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                  backgroundColor: shareMenuOpen ? 'var(--bg-hover)' : 'transparent',
+                }}
+                title="复制汇报纯文本 / 富文本，或导出 PDF / 长图 / HTML"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">导出/分享</span>
+                <ChevronDown className="w-3 h-3 opacity-70" />
+              </button>
+
+              {shareMenuOpen && (
+                <div
+                  className="absolute right-0 mt-1.5 w-64 rounded-xl border shadow-xl p-1.5 z-50 text-xs"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onCopyImPlain();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                    style={{ backgroundColor: 'var(--bg-hover)' }}
+                  >
+                    <ClipboardCopy className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                    <div className="min-w-0">
+                      <div className="font-medium">复制 IM 汇报纯文本</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        自动去符号编号，适直粘微信/企微/飞书
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onCopyRich();
+                    }}
+                    className="w-full mt-0.5 px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                    <div className="min-w-0">
+                      <div className="font-medium">复制富文本格式</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        保留排版，适直粘飞书文档 / Word / 邮件
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onOpenImPublish();
+                    }}
+                    className="w-full mt-0.5 px-2.5 py-2 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                  >
+                    <Send className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
+                    <div className="min-w-0">
+                      <div className="font-medium">投递到办公 IM / 日报系统...</div>
+                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        企微 / 飞书卡片 / 钉钉 / 自定义接口
+                      </div>
+                    </div>
+                  </button>
+
+                  <div
+                    className="my-1 border-t"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onExportPdf();
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                  >
+                    <Printer className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                    <span>导出高颜值 PDF（打印排版）</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onExportPng();
+                    }}
+                    className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                    <span>导出高清知识卡片长图（PNG）</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShareMenuOpen(false);
+                      onExportHtml();
+                    }}
+                    className="w-full mt-0.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2.5 text-left cursor-pointer hover:opacity-85"
+                  >
+                    <Download className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                    <span>导出独立 HTML 网页</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -248,8 +414,9 @@ export function TitleBar({
             backgroundColor: 'var(--accent-soft)',
             color: 'var(--accent-primary)',
           }}
-          title="拉取 Antigravity / Codex / Claude 对话、查看额度并一键生成日报"
+          title="拉取 Antigravity / Codex / Claude / Git 记录、合成周报并一键投递"
         >
+          <FileText className="hidden" />
           <Sparkles className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">AI 日报</span>
         </button>
