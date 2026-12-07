@@ -70,11 +70,18 @@ pub struct DailyBridgeRuntime {
     pub pending_prompt: Option<PendingGeminiPrompt>,
     pub last_gpt_sync_at: Option<String>,
     pub latest_report: Option<IncomingDailyReport>,
+    pub last_extension_seen_ms: i64,
     pub last_gemini_tab_seen_ms: i64,
     pub last_chatgpt_tab_seen_ms: i64,
 }
 
 impl DailyBridgeRuntime {
+    pub fn has_live_extension(&self) -> bool {
+        let now_ms = Local::now().timestamp_millis();
+        self.last_extension_seen_ms > 0
+            && now_ms.saturating_sub(self.last_extension_seen_ms) <= 18_000
+    }
+
     pub fn has_live_tab(&self, target: &str) -> bool {
         let now_ms = Local::now().timestamp_millis();
         let last_seen = if target == "chatgpt" {
@@ -82,7 +89,7 @@ impl DailyBridgeRuntime {
         } else {
             self.last_gemini_tab_seen_ms
         };
-        last_seen > 0 && now_ms.saturating_sub(last_seen) <= 12_000
+        last_seen > 0 && now_ms.saturating_sub(last_seen) <= 18_000
     }
 }
 
@@ -409,15 +416,22 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/bridge/pending-prompt") => {
             let now_ms = Local::now().timestamp_millis();
-            let gemini_tabs = parse_query_u32(&req.query, "geminiTabs").unwrap_or(0);
-            let chatgpt_tabs = parse_query_u32(&req.query, "chatgptTabs").unwrap_or(0);
+            let gemini_tabs_opt = parse_query_u32(&req.query, "geminiTabs");
+            let chatgpt_tabs_opt = parse_query_u32(&req.query, "chatgptTabs");
             let source_hint = parse_query_str(&req.query, "source").unwrap_or("");
             let pending = if let Ok(mut rt) = state.lock() {
-                if gemini_tabs > 0 || source_hint == "gemini" {
-                    rt.last_gemini_tab_seen_ms = now_ms;
+                rt.last_extension_seen_ms = now_ms;
+                match gemini_tabs_opt {
+                    Some(n) if n > 0 => rt.last_gemini_tab_seen_ms = now_ms,
+                    Some(0) => rt.last_gemini_tab_seen_ms = 0,
+                    _ if source_hint == "gemini" => rt.last_gemini_tab_seen_ms = now_ms,
+                    _ => {}
                 }
-                if chatgpt_tabs > 0 || source_hint == "chatgpt" {
-                    rt.last_chatgpt_tab_seen_ms = now_ms;
+                match chatgpt_tabs_opt {
+                    Some(n) if n > 0 => rt.last_chatgpt_tab_seen_ms = now_ms,
+                    Some(0) => rt.last_chatgpt_tab_seen_ms = 0,
+                    _ if source_hint == "chatgpt" => rt.last_chatgpt_tab_seen_ms = now_ms,
+                    _ => {}
                 }
                 rt.pending_prompt.clone()
             } else {

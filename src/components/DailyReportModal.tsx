@@ -828,15 +828,15 @@ export function DailyReportModal({
             ? `⚡ 已静默复用已打开的网页端 ${label} 标签页（未新开窗口），正在自动生成并等待回传...`
             : `⚡ 已静默投递到已打开的网页端 ${label} 标签页（未新开窗口）`,
         );
-        // 4.5s 安全兜底：万一已有标签页刚被关闭未能接管，自动打开一次兜底
+        // 7.5s 安全兜底：仅当浏览器完全未启动或扩展未响应接管时，才自动打开一次兜底
         setTimeout(() => {
           void getDailyBridgeInfo().then((info) => {
             if (info?.hasPendingPrompt) {
               void openWebTargetFallback(target);
-              onNotify(`未等到旧标签页响应，已自动打开网页端 ${label} 兜底接管`);
+              onNotify(`未检测到浏览器伴侣扩展接管，已自动打开网页端 ${label} 兜底`);
             }
           });
-        }, 4500);
+        }, 7500);
       } else {
         onNotify(
           autoReturn

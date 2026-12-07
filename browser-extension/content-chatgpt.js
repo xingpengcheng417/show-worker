@@ -7,6 +7,7 @@
   let activeAutoReturnTimer = null;
   let collapsed = false;
 
+  document.getElementById('showworker-gpt-bridge-root')?.remove();
   const host = document.createElement('div');
   host.id = 'showworker-gpt-bridge-root';
   host.style.position = 'fixed';
@@ -330,7 +331,7 @@
     );
   }
 
-  function startAutoReturnWatcher(dateLabel, baselineCount, baselineText) {
+  function startAutoReturnWatcher(dateLabel, baseline) {
     stopAutoReturnWatcher();
     const startedAt = Date.now();
     let lastObservedText = '';
@@ -346,8 +347,12 @@
       }
 
       const nodes = getChatGptAssistantNodes();
+      const curLastResp = nodes.length > 0 ? nodes[nodes.length - 1] : null;
       const latest = extractLatestChatGptMarkdown();
-      const changed = nodes.length > baselineCount || (latest && latest !== baselineText);
+      const changed =
+        (curLastResp && curLastResp !== baseline.lastResponseNode) ||
+        nodes.length > baseline.responseCount ||
+        (latest && latest !== baseline.responseText);
       if (!changed) {
         return;
       }
@@ -469,9 +474,16 @@
 
   function hasChatGptSubmissionStarted(baseline) {
     if (isChatGptGenerating()) return true;
-    if (getChatGptUserNodes().length > baseline.userCount) return true;
+    const userNodes = getChatGptUserNodes();
+    const curLastUser = userNodes.length > 0 ? userNodes[userNodes.length - 1] : null;
+    if (userNodes.length > baseline.userCount || (curLastUser && curLastUser !== baseline.lastUserNode)) {
+      return true;
+    }
     const nodes = getChatGptAssistantNodes();
-    if (nodes.length > baseline.responseCount) return true;
+    const curLastResp = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+    if (nodes.length > baseline.responseCount || (curLastResp && curLastResp !== baseline.lastResponseNode)) {
+      return true;
+    }
     const latest = extractLatestChatGptMarkdown();
     if (latest && latest !== baseline.responseText) return true;
     if (
@@ -576,11 +588,14 @@
         return;
       }
 
-      await ensureFreshChatGptIfNeeded();
-
+      // 直接在当前已打开的同一个标签页与对话中继续发送
+      const initUserNodes = getChatGptUserNodes();
+      const initRespNodes = getChatGptAssistantNodes();
       const baseline = {
-        userCount: getChatGptUserNodes().length,
-        responseCount: getChatGptAssistantNodes().length,
+        userCount: initUserNodes.length,
+        lastUserNode: initUserNodes.length > 0 ? initUserNodes[initUserNodes.length - 1] : null,
+        responseCount: initRespNodes.length,
+        lastResponseNode: initRespNodes.length > 0 ? initRespNodes[initRespNodes.length - 1] : null,
         responseText: extractLatestChatGptMarkdown(),
         pathname: window.location.pathname,
       };
@@ -600,6 +615,15 @@
           // ignore
         }
       }
+      try {
+        void chrome.runtime.sendMessage({
+          type: 'SW_PROMPT_ACCEPTED',
+          target: 'chatgpt',
+          promptId: pending.promptId,
+        });
+      } catch {
+        // ignore
+      }
       if (!alreadyConsumed && pending.promptId) {
         await chrome.runtime.sendMessage({
           type: 'BRIDGE_CONSUME_PROMPT',
@@ -612,11 +636,7 @@
         const submitted = await submitChatGptWithNetworkRetry(pending.prompt, baseline);
         if (submitted) {
           if (pending.autoReturn) {
-            startAutoReturnWatcher(
-              pending.dateLabel || '',
-              baseline.responseCount,
-              baseline.responseText,
-            );
+            startAutoReturnWatcher(pending.dateLabel || '', baseline);
           } else {
             setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
           }
@@ -625,11 +645,7 @@
             fillPromptIntoChatGpt(pending.prompt);
           }
           if (pending.autoReturn) {
-            startAutoReturnWatcher(
-              pending.dateLabel || '',
-              baseline.responseCount,
-              baseline.responseText,
-            );
+            startAutoReturnWatcher(pending.dateLabel || '', baseline);
           }
           setStatus(
             `⚠️ 网络较慢导致自动提交未确认成功，日报素材已保留在输入框中；网络恢复后手动点发送即可自动回传！`,
@@ -642,6 +658,19 @@
       isExecutingPrompt = false;
     }
   }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'SW_PING') {
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg?.type === 'RUN_PENDING_PROMPT' && msg.pending) {
+      void executePendingPrompt(msg.pending, true);
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
 
   let bgPort = null;
   function connectBackgroundPort() {

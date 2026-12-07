@@ -1,4 +1,5 @@
 const DEFAULT_PORT = 27182;
+const ALARM_NAME = 'showworker-bridge-keepalive';
 
 const activePorts = {
   gemini: new Set(),
@@ -7,11 +8,49 @@ const activePorts = {
 
 let bgPollTimer = null;
 let bgPollingInFlight = false;
+let currentPollIntervalMs = 1500;
 let lastDispatchedPromptId = '';
+let creatingOffscreen = null;
+
 const unacceptedPromptByTarget = {
   gemini: null,
   chatgpt: null,
 };
+
+async function ensureOffscreenKeepalive() {
+  if (!chrome.offscreen) return;
+  try {
+    if (chrome.runtime.getContexts) {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+      });
+      if (contexts && contexts.length > 0) return;
+    }
+    if (creatingOffscreen) {
+      await creatingOffscreen;
+      return;
+    }
+    creatingOffscreen = chrome.offscreen.createDocument({
+      url: 'offscreen.html',
+      reasons: ['BLOBS'],
+      justification: 'Keep localhost ShowWorker daily report bridge connected without opening duplicate tabs',
+    });
+    await creatingOffscreen;
+  } catch {
+    // 已存在或当前浏览器不支持时忽略
+  } finally {
+    creatingOffscreen = null;
+  }
+}
+
+function ensureAlarm() {
+  if (!chrome.alarms) return;
+  try {
+    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+  } catch {
+    // ignore
+  }
+}
 
 async function getBridgeConfig() {
   const data = await chrome.storage.local.get({
@@ -55,70 +94,190 @@ async function bridgeRequest(path, method = 'GET', body = null) {
   return { ok: true, status: resp.status, data: json };
 }
 
-function pickPreferredPort(target) {
-  const ports = Array.from(activePorts[target] || []);
-  if (ports.length === 0) return null;
-  const activeTabPort = ports.find((p) => p.sender?.tab?.active);
-  return activeTabPort || ports[ports.length - 1];
+async function queryTargetTabs(target) {
+  try {
+    const patterns =
+      target === 'chatgpt'
+        ? ['https://chatgpt.com/*', 'https://chat.openai.com/*']
+        : ['https://gemini.google.com/*'];
+    return (await chrome.tabs.query({ url: patterns })) || [];
+  } catch {
+    return [];
+  }
 }
 
-async function pollBridgeForOpenTabs() {
-  if (bgPollingInFlight) return;
-  const geminiCount = activePorts.gemini.size;
-  const chatgptCount = activePorts.chatgpt.size;
-  if (geminiCount === 0 && chatgptCount === 0) {
-    stopBgPoller();
-    return;
+function pickBestTab(tabs) {
+  if (!tabs || tabs.length === 0) return null;
+  const activeTab = tabs.find((t) => t.active && !t.discarded);
+  if (activeTab) return activeTab;
+  const nonDiscarded = tabs.filter((t) => !t.discarded);
+  if (nonDiscarded.length > 0) {
+    return nonDiscarded[nonDiscarded.length - 1];
+  }
+  return tabs[tabs.length - 1];
+}
+
+function sendTabMessageAsync(tabId, payload) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, payload, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message });
+        } else {
+          resolve(resp || { ok: true });
+        }
+      });
+    } catch (err) {
+      resolve({ ok: false, error: String(err) });
+    }
+  });
+}
+
+async function dispatchPromptToSingleTab(target, pending, existingTabs) {
+  const scriptFile = target === 'chatgpt' ? 'content-chatgpt.js' : 'content-gemini.js';
+  const targetUrl =
+    target === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app';
+
+  unacceptedPromptByTarget[target] = { pending, dispatchedAt: Date.now() };
+
+  const chosenTab = pickBestTab(existingTabs);
+  if (chosenTab && chosenTab.id != null) {
+    const tabId = chosenTab.id;
+    try {
+      // 在浏览器窗口内切到该标签页以解除后台渲染冻结（不抢占操作系统焦点）
+      await chrome.tabs.update(tabId, { active: true });
+    } catch {
+      // ignore
+    }
+
+    // 若标签页曾被 Chrome 内存节省程序休眠丢弃，直接在原标签页重载，重连后自动执行缓存任务
+    if (chosenTab.discarded) {
+      try {
+        await chrome.tabs.reload(tabId);
+        return;
+      } catch {
+        // ignore
+      }
+    }
+
+    // 1. 优先直接发消息给该标签页已有的内容脚本
+    const pingRes = await sendTabMessageAsync(tabId, {
+      type: 'RUN_PENDING_PROMPT',
+      pending,
+    });
+    if (pingRes?.ok) {
+      return;
+    }
+
+    // 2. 若该标签页是在扩展安装/刷新前就打开的旧页面，热注入最新脚本后直接在同一标签页发送（零刷新、零新开页）
+    if (chrome.scripting) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: [scriptFile],
+        });
+        await new Promise((r) => setTimeout(r, 350));
+        const retryRes = await sendTabMessageAsync(tabId, {
+          type: 'RUN_PENDING_PROMPT',
+          pending,
+        });
+        if (retryRes?.ok) {
+          return;
+        }
+      } catch {
+        // 若热注入受限则原地刷新该标签页接管
+      }
+    }
+
+    try {
+      await chrome.tabs.reload(tabId);
+      return;
+    } catch {
+      // fallback below
+    }
   }
 
+  // 仅当整个浏览器里没有任何已打开的对应标签页时，才新建唯一一个标签页
+  try {
+    await chrome.tabs.create({ url: targetUrl, active: true });
+  } catch {
+    // ignore
+  }
+}
+
+function adjustPollInterval(ms) {
+  if (bgPollTimer && currentPollIntervalMs === ms) return;
+  if (bgPollTimer) {
+    clearInterval(bgPollTimer);
+    bgPollTimer = null;
+  }
+  currentPollIntervalMs = ms;
+  bgPollTimer = setInterval(() => {
+    void pollBridgeAlways();
+  }, ms);
+}
+
+async function pollBridgeAlways() {
+  if (bgPollingInFlight) return;
   bgPollingInFlight = true;
   try {
+    const [geminiTabs, chatgptTabs] = await Promise.all([
+      queryTargetTabs('gemini'),
+      queryTargetTabs('chatgpt'),
+    ]);
+    const gCount = Math.max(geminiTabs.length, activePorts.gemini.size);
+    const cCount = Math.max(chatgptTabs.length, activePorts.chatgpt.size);
+
     const res = await bridgeRequest(
-      `/api/bridge/pending-prompt?geminiTabs=${geminiCount}&chatgptTabs=${chatgptCount}`,
+      `/api/bridge/pending-prompt?extReady=1&geminiTabs=${gCount}&chatgptTabs=${cCount}`,
       'GET',
     );
-    if (!res?.ok) return;
+    if (!res?.ok) {
+      adjustPollInterval(3000);
+      return;
+    }
+
+    // ShowWorker 在线时保持 1.2s 高响应轮询
+    adjustPollInterval(1200);
+
     const pending = res.data?.pendingPrompt;
     if (!pending || !pending.prompt || pending.promptId === lastDispatchedPromptId) {
       return;
     }
 
     const target = pending.target === 'chatgpt' ? 'chatgpt' : 'gemini';
-    const port = pickPreferredPort(target);
-    if (!port) return;
-
     lastDispatchedPromptId = pending.promptId;
-    unacceptedPromptByTarget[target] = { pending, dispatchedAt: Date.now() };
     await bridgeRequest('/api/bridge/prompt-consumed', 'POST', {
       promptId: pending.promptId,
     });
 
-    try {
-      port.postMessage({ type: 'RUN_PENDING_PROMPT', pending });
-    } catch {
-      activePorts[target].delete(port);
-    }
+    const targetTabs = target === 'chatgpt' ? chatgptTabs : geminiTabs;
+    await dispatchPromptToSingleTab(target, pending, targetTabs);
   } catch {
-    // ShowWorker 未启动或网络暂不可用时静默跳过
+    // ShowWorker 未启动时降频到 3.5s 静默待命
+    adjustPollInterval(3500);
   } finally {
     bgPollingInFlight = false;
   }
 }
 
-function ensureBgPoller() {
-  if (bgPollTimer) return;
-  void pollBridgeForOpenTabs();
-  bgPollTimer = setInterval(() => {
-    void pollBridgeForOpenTabs();
-  }, 1500);
+function bootstrapBackground() {
+  void ensureOffscreenKeepalive();
+  ensureAlarm();
+  adjustPollInterval(1200);
+  void pollBridgeAlways();
 }
 
-function stopBgPoller() {
-  if (bgPollTimer) {
-    clearInterval(bgPollTimer);
-    bgPollTimer = null;
+bootstrapBackground();
+
+chrome.runtime.onStartup?.addListener(bootstrapBackground);
+chrome.runtime.onInstalled?.addListener(bootstrapBackground);
+chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM_NAME) {
+    void ensureOffscreenKeepalive();
+    void pollBridgeAlways();
   }
-}
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   const target =
@@ -130,9 +289,9 @@ chrome.runtime.onConnect.addListener((port) => {
   if (!target) return;
 
   activePorts[target].add(port);
-  ensureBgPoller();
+  void pollBridgeAlways();
 
-  // 若此前刚打开的页面在弱网跳转/刷新前尚未完成填框，重连后自动补发一次
+  // 若刚打开/刚重载的标签页有待执行任务，重连后立即下发
   const cached = unacceptedPromptByTarget[target];
   if (cached && Date.now() - cached.dispatchedAt <= 45000) {
     try {
@@ -144,7 +303,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onMessage.addListener((msg) => {
     if (msg?.type === 'SW_KEEPALIVE') {
-      ensureBgPoller();
+      void pollBridgeAlways();
     } else if (msg?.type === 'SW_PROMPT_ACCEPTED') {
       if (
         unacceptedPromptByTarget[target]?.pending?.promptId === msg.promptId ||
@@ -157,9 +316,6 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onDisconnect.addListener(() => {
     activePorts[target].delete(port);
-    if (activePorts.gemini.size === 0 && activePorts.chatgpt.size === 0) {
-      stopBgPoller();
-    }
   });
 });
 
@@ -167,13 +323,29 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
       switch (message?.type) {
+        case 'SW_OFFSCREEN_HEARTBEAT': {
+          void pollBridgeAlways();
+          sendResponse({ ok: true });
+          return;
+        }
+        case 'SW_PROMPT_ACCEPTED': {
+          const t = message.target === 'chatgpt' ? 'chatgpt' : 'gemini';
+          if (
+            unacceptedPromptByTarget[t]?.pending?.promptId === message.promptId ||
+            !message.promptId
+          ) {
+            unacceptedPromptByTarget[t] = null;
+          }
+          sendResponse({ ok: true });
+          return;
+        }
         case 'BRIDGE_HEALTH': {
           const res = await bridgeRequest('/api/bridge/health', 'GET');
           sendResponse(res);
           return;
         }
         case 'BRIDGE_GET_PENDING_PROMPT': {
-          const src = message.source ? `?source=${encodeURIComponent(message.source)}` : '';
+          const src = message.source ? `?source=${encodeURIComponent(message.source)}&extReady=1` : '?extReady=1';
           const res = await bridgeRequest(`/api/bridge/pending-prompt${src}`, 'GET');
           sendResponse(res);
           return;
