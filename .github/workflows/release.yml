@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-node@v4
         with:
@@ -59,7 +60,8 @@ jobs:
         id: changelog
         shell: bash
         run: |
-          node - <<'NODE_EOF'
+          git fetch --tags --force --quiet || true
+          node --input-type=commonjs - <<'NODE_EOF'
           const { execFileSync } = require('node:child_process');
           const fs = require('node:fs');
 
