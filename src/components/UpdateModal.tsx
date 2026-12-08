@@ -24,6 +24,77 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function cleanReleaseInlineText(line: string): string {
+  return line
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .trim();
+}
+
+function renderReleaseNotes(rawBody?: string, hideDownloadSection = false) {
+  const text = rawBody?.trim();
+  if (!text) {
+    return <div>包含体验优化与稳定性修复。</div>;
+  }
+
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const elements: React.ReactNode[] = [];
+  let skipCurrentSection = false;
+
+  lines.forEach((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+
+    const mdHeading = /^#{1,4}\s+(.+)$/.exec(trimmed);
+    const bracketHeading = /^【(.+)】$/.exec(trimmed);
+    if (mdHeading || bracketHeading) {
+      const title = cleanReleaseInlineText(mdHeading ? mdHeading[1] : bracketHeading![1]);
+      skipCurrentSection =
+        hideDownloadSection && (title.includes('下载与安装') || title.includes('安装包说明'));
+      if (!skipCurrentSection) {
+        elements.push(
+          <div
+            key={`h-${idx}`}
+            className="font-semibold pt-1.5 first:pt-0"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {title}
+          </div>,
+        );
+      }
+      return;
+    }
+
+    if (skipCurrentSection) return;
+    if (trimmed.startsWith('>')) {
+      if (hideDownloadSection && trimmed.includes('一键升级')) return;
+      elements.push(
+        <div key={`q-${idx}`} className="opacity-85">
+          {cleanReleaseInlineText(trimmed.replace(/^>\s*/, ''))}
+        </div>,
+      );
+      return;
+    }
+
+    const bullet = /^(?:[-*•])\s+(.+)$/.exec(trimmed);
+    if (bullet) {
+      elements.push(
+        <div key={`b-${idx}`} className="flex items-start gap-1.5 pl-0.5">
+          <span style={{ color: 'var(--accent-primary)' }} className="shrink-0">
+            •
+          </span>
+          <span>{cleanReleaseInlineText(bullet[1])}</span>
+        </div>,
+      );
+      return;
+    }
+
+    elements.push(<div key={`p-${idx}`}>{cleanReleaseInlineText(trimmed)}</div>);
+  });
+
+  return elements.length > 0 ? elements : <div>包含体验优化与稳定性修复。</div>;
+}
+
 export function UpdateModal({
   open,
   appVersion,
@@ -140,10 +211,10 @@ export function UpdateModal({
               </div>
 
               <div
-                className="max-h-36 overflow-y-auto thin-scroll whitespace-pre-wrap leading-relaxed"
+                className="max-h-48 overflow-y-auto thin-scroll leading-relaxed space-y-1 pr-1"
                 style={{ color: 'var(--text-muted)' }}
               >
-                {updateInfo.body?.trim() || '包含体验优化与稳定性修复。'}
+                {renderReleaseNotes(updateInfo.body, updateInfo.installMode === 'direct')}
               </div>
 
               {updateInfo.installMode === 'direct' && (

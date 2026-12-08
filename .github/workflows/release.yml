@@ -22,6 +22,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -53,6 +55,88 @@ jobs:
           fi
           echo "args=$ARGS" >> "$GITHUB_OUTPUT"
 
+      - name: Generate release changelog
+        id: changelog
+        shell: bash
+        run: |
+          node - <<'NODE_EOF'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+
+          function git(...args) {
+            return execFileSync('git', args, { encoding: 'utf8' }).trim();
+          }
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const curTag = process.env.GITHUB_REF_NAME && process.env.GITHUB_REF_NAME.startsWith('v')
+            ? process.env.GITHUB_REF_NAME
+            : `v${pkg.version}`;
+
+          const tags = git('tag', '--list', 'v*', '--sort=-version:refname')
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+          const curIdx = tags.indexOf(curTag);
+          const prevTag = curIdx >= 0 ? tags[curIdx + 1] : tags[0];
+          const range = prevTag && prevTag !== curTag ? `${prevTag}..HEAD` : 'HEAD~10..HEAD';
+
+          let subjects = [];
+          try {
+            subjects = git('log', range, '--no-merges', '--pretty=format:%s')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          } catch {
+            subjects = git('log', '-n', '10', '--no-merges', '--pretty=format:%s')
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+
+          const groups = { feat: [], perf: [], fix: [], other: [] };
+          const seen = new Set();
+
+          for (const raw of subjects) {
+            if (/^chore\(release\):/i.test(raw) || /^release:/i.test(raw)) continue;
+            const m = /^([a-zA-Z]+)(?:\([^)]+\))?!?:\s*(.+)$/.exec(raw);
+            const type = m ? m[1].toLowerCase() : 'other';
+            const text = (m ? m[2] : raw).trim();
+            if (!text || seen.has(text)) continue;
+            seen.add(text);
+
+            if (type === 'feat') groups.feat.push(text);
+            else if (type === 'perf') groups.perf.push(text);
+            else if (type === 'fix') groups.fix.push(text);
+            else if (type !== 'chore' && type !== 'ci' && type !== 'test') groups.other.push(text);
+          }
+
+          const sections = [];
+          if (groups.feat.length) {
+            sections.push('【新增功能】\n' + groups.feat.map((t) => `• ${t}`).join('\n'));
+          }
+          if (groups.perf.length) {
+            sections.push('【性能优化】\n' + groups.perf.map((t) => `• ${t}`).join('\n'));
+          }
+          if (groups.fix.length) {
+            sections.push('【问题修复】\n' + groups.fix.map((t) => `• ${t}`).join('\n'));
+          }
+          if (groups.other.length) {
+            sections.push('【体验改进】\n' + groups.other.map((t) => `• ${t}`).join('\n'));
+          }
+          if (sections.length === 0) {
+            sections.push('【更新内容】\n• 常规性能优化与稳定性改进');
+          }
+
+          sections.push(
+            `【安装包说明】\n• Windows：ShowWorker_${pkg.version}_x64-setup.exe（支持应用内一键下载覆盖升级）\n• macOS：ShowWorker_${pkg.version}_universal.dmg（Apple Silicon 与 Intel 双架构通用）`
+          );
+
+          const body = sections.join('\n\n');
+          const outPath = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(outPath, `body<<EOF_CHANGELOG_BODY\n${body}\nEOF_CHANGELOG_BODY\n`, 'utf8');
+          NODE_EOF
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -62,12 +146,6 @@ jobs:
           args: ${{ steps.build_args.outputs.args }}
           tagName: v__VERSION__
           releaseName: "ShowWorker v__VERSION__"
-          releaseBody: |
-            ### 下载与安装
-
-            - **Windows 用户**：下载 `ShowWorker___VERSION___x64-setup.exe`（简体中文安装向导，双击安装即可使用）
-            - **macOS 用户**：下载 `ShowWorker___VERSION___universal.dmg`（支持 Apple Silicon 与 Intel 双架构）
-
-            > 已安装签名版旧客户端的用户可在应用内自动检测并一键升级。
+          releaseBody: ${{ steps.changelog.outputs.body }}
           releaseDraft: false
           prerelease: false
