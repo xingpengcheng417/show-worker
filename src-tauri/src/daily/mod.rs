@@ -6,6 +6,8 @@ pub mod generator;
 pub mod git_commits;
 pub mod gpt;
 pub mod im_webhook;
+pub mod insights;
+pub mod memo;
 pub mod quota;
 pub mod sanitizer;
 
@@ -21,6 +23,7 @@ pub enum ConversationSource {
     Claude,
     Chatgpt,
     Git,
+    Memo,
 }
 
 impl ConversationSource {
@@ -31,6 +34,7 @@ impl ConversationSource {
             Self::Claude => "Claude",
             Self::Chatgpt => "ChatGPT",
             Self::Git => "Git",
+            Self::Memo => "今日速记",
         }
     }
 }
@@ -303,6 +307,7 @@ pub fn scan_all_sources(
     sources: &[ConversationSource],
     gpt_store_path: &std::path::Path,
     git_roots: Option<&[String]>,
+    workspace_root: Option<&std::path::Path>,
 ) -> Result<DailyScanResult, String> {
     let (start, end) = parse_date_range(start_date, end_date)?;
     let include = |target: ConversationSource| sources.is_empty() || sources.contains(&target);
@@ -310,6 +315,7 @@ pub fn scan_all_sources(
     let mut all = Vec::new();
     let mut stats = Vec::new();
 
+    let want_memo = sources.contains(&ConversationSource::Memo);
     let want_ag = include(ConversationSource::Antigravity);
     let want_codex = include(ConversationSource::Codex);
     let want_claude = include(ConversationSource::Claude);
@@ -317,7 +323,9 @@ pub fn scan_all_sources(
     let want_gpt = sources.contains(&ConversationSource::Chatgpt);
 
     // 多数据源并发扫描，总耗时取决于最慢的单个源而非所有源串行累加
-    let (ag_res, codex_res, claude_res, git_res, gpt_res) = std::thread::scope(|s| {
+    let (memo_res, ag_res, codex_res, claude_res, git_res, gpt_res) = std::thread::scope(|s| {
+        let h_memo = want_memo
+            .then(|| s.spawn(move || memo::scan_memos_as_conversations(workspace_root, start, end)));
         let h_ag = want_ag.then(|| s.spawn(move || antigravity::scan_default(start, end)));
         let h_codex = want_codex.then(|| s.spawn(move || codex::scan_default(start, end)));
         let h_claude = want_claude.then(|| s.spawn(move || claude::scan_default(start, end)));
@@ -327,6 +335,7 @@ pub fn scan_all_sources(
             want_gpt.then(|| s.spawn(move || gpt::scan_stored(gpt_store_path, start, end)));
 
         (
+            h_memo.and_then(|h| h.join().ok()),
             h_ag.and_then(|h| h.join().ok()),
             h_codex.and_then(|h| h.join().ok()),
             h_claude.and_then(|h| h.join().ok()),
@@ -336,6 +345,7 @@ pub fn scan_all_sources(
     });
 
     for (src, res) in [
+        (ConversationSource::Memo, memo_res),
         (ConversationSource::Antigravity, ag_res),
         (ConversationSource::Codex, codex_res),
         (ConversationSource::Claude, claude_res),

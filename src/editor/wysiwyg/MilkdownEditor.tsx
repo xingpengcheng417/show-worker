@@ -24,7 +24,11 @@ import {
   setAlignCommand,
   toggleStrikethroughCommand,
 } from '@milkdown/preset-gfm';
+import { TextSelection } from '@milkdown/prose/state';
 import { callCommand, getHTML, insert, replaceAll } from '@milkdown/utils';
+import { Sparkles } from 'lucide-react';
+import { InlineAiPopover } from '@/components/InlineAiPopover';
+import { tryConvertTsvToMarkdownTable } from '@/core/markdown/smartPaste';
 
 export interface MilkdownEditorHandle {
   insertMarkdownBlock: (markdownSnippet: string) => void;
@@ -43,6 +47,7 @@ interface MilkdownEditorProps {
   onChange: (nextMarkdown: string) => void;
   onOpenSlashMenu: () => void;
   onSaveImage: (fileName: string, base64Data: string) => Promise<string | null>;
+  onNotify?: (msg: string) => void;
 }
 
 export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorProps>(
@@ -57,6 +62,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
       onChange,
       onOpenSlashMenu,
       onSaveImage,
+      onNotify,
     },
     ref,
   ) {
@@ -69,19 +75,25 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
     const onChangeRef = useRef(onChange);
     const onOpenSlashRef = useRef(onOpenSlashMenu);
     const onSaveImageRef = useRef(onSaveImage);
+    const onNotifyRef = useRef(onNotify);
     const typewriterRef = useRef(typewriterMode);
 
     onChangeRef.current = onChange;
     onOpenSlashRef.current = onOpenSlashMenu;
     onSaveImageRef.current = onSaveImage;
+    onNotifyRef.current = onNotify;
     typewriterRef.current = typewriterMode;
 
     const [inTable, setInTable] = useState(false);
+    const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
     const [selectionBar, setSelectionBar] = useState<{
       visible: boolean;
       top: number;
       left: number;
-    }>({ visible: false, top: 0, left: 0 });
+      from: number;
+      to: number;
+      text: string;
+    }>({ visible: false, top: 0, left: 0, from: 0, to: 0, text: '' });
 
     const syncActiveBlockAndSelection = () => {
       const editor = editorRef.current;
@@ -134,10 +146,14 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
           // 划词轻量格式浮窗定位
           if (!selection.empty) {
             const coords = view.coordsAtPos(selection.from);
+            const selectedText = state.doc.textBetween(selection.from, selection.to, '\n\n');
             setSelectionBar({
               visible: true,
               top: Math.max(48, coords.top - 42),
-              left: Math.max(16, Math.min(window.innerWidth - 210, coords.left)),
+              left: Math.max(16, Math.min(window.innerWidth - 280, coords.left)),
+              from: selection.from,
+              to: selection.to,
+              text: selectedText,
             });
           } else {
             setSelectionBar((prev) => (prev.visible ? { ...prev, visible: false } : prev));
@@ -284,7 +300,38 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
           );
           if (hasImg) {
             e.preventDefault();
+            e.stopPropagation();
             void handleImageFiles(e.clipboardData.files);
+            return;
+          }
+        }
+
+        const plain = e.clipboardData?.getData('text/plain') || '';
+        if (plain && plain.includes('\t') && editorRef.current) {
+          let insideCodeOrTable = false;
+          try {
+            editorRef.current.action((ctx) => {
+              const view = ctx.get(editorViewCtx);
+              const { $from } = view.state.selection;
+              for (let d = $from.depth; d >= 0; d -= 1) {
+                const name = $from.node(d).type.name;
+                if (name === 'code_block' || name === 'fence' || name === 'table') {
+                  insideCodeOrTable = true;
+                  break;
+                }
+              }
+            });
+          } catch {
+            // ignore
+          }
+          if (!insideCodeOrTable) {
+            const mdTable = tryConvertTsvToMarkdownTable(plain);
+            if (mdTable) {
+              e.preventDefault();
+              e.stopPropagation();
+              editorRef.current.action(insert(`\n${mdTable}\n`));
+              onNotifyRef.current?.('已自动将粘贴的表格文本转换为对齐的 Markdown 表格');
+            }
           }
         }
       };
@@ -303,14 +350,14 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
 
       container.addEventListener('compositionstart', handleCompositionStart);
       container.addEventListener('compositionend', handleCompositionEnd);
-      container.addEventListener('paste', onPaste);
+      container.addEventListener('paste', onPaste, true);
       container.addEventListener('drop', onDrop);
 
       return () => {
         disposed = true;
         container.removeEventListener('compositionstart', handleCompositionStart);
         container.removeEventListener('compositionend', handleCompositionEnd);
-        container.removeEventListener('paste', onPaste);
+        container.removeEventListener('paste', onPaste, true);
         container.removeEventListener('drop', onDrop);
         if (editorRef.current) {
           void editorRef.current.destroy();
@@ -438,9 +485,9 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
         )}
 
         {/* 划词极简工具浮窗 */}
-        {selectionBar.visible && (
+        {selectionBar.visible && !aiPopoverOpen && (
           <div
-            className="fixed z-40 px-1.5 py-1 rounded-lg border shadow-lg flex items-center gap-1 text-xs"
+            className="fixed z-40 px-1.5 py-1 rounded-lg border shadow-lg flex items-center gap-1 text-xs no-print"
             style={{
               top: selectionBar.top,
               left: selectionBar.left,
@@ -492,8 +539,70 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
             >
               Code
             </button>
+            <button
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setAiPopoverOpen(true);
+              }}
+              className="px-2 py-1 rounded font-medium cursor-pointer flex items-center gap-1"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--accent-primary)',
+              }}
+              title="AI 提炼要点、转正式技术表述、转规范窄表或生成 Mermaid 图"
+            >
+              <Sparkles className="w-3 h-3" />
+              <span>AI 润色</span>
+            </button>
           </div>
         )}
+
+        <InlineAiPopover
+          open={aiPopoverOpen}
+          selectedText={selectionBar.text}
+          anchorTop={selectionBar.top + 38}
+          anchorLeft={selectionBar.left}
+          onReplaceSelection={(newMd) => {
+            const editor = editorRef.current;
+            if (!editor) return;
+            try {
+              editor.action((ctx) => {
+                const view = ctx.get(editorViewCtx);
+                const maxPos = view.state.doc.content.size;
+                const from = Math.max(0, Math.min(selectionBar.from, maxPos));
+                const to = Math.max(from, Math.min(selectionBar.to, maxPos));
+                view.focus();
+                view.dispatch(
+                  view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)),
+                );
+              });
+              editor.action(insert(newMd));
+            } catch {
+              // ignore
+            }
+          }}
+          onInsertBelow={(newMd) => {
+            const editor = editorRef.current;
+            if (!editor) return;
+            try {
+              editor.action((ctx) => {
+                const view = ctx.get(editorViewCtx);
+                const maxPos = view.state.doc.content.size;
+                const to = Math.max(0, Math.min(selectionBar.to, maxPos));
+                view.focus();
+                view.dispatch(
+                  view.state.tr.setSelection(TextSelection.create(view.state.doc, to, to)),
+                );
+              });
+              editor.action(insert(`\n\n${newMd}`));
+            } catch {
+              // ignore
+            }
+          }}
+          onClose={() => setAiPopoverOpen(false)}
+          onNotify={(msg) => onNotifyRef.current?.(msg)}
+        />
 
         <div ref={mountRef} />
       </div>

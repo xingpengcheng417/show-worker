@@ -557,11 +557,13 @@
     );
   }
 
-  function startAutoReturnWatcher(dateLabel, baseline) {
+  function startAutoReturnWatcher(dateLabel, baseline, taskMeta = {}) {
     stopAutoReturnWatcher();
     const startedAt = Date.now();
     let lastObservedText = '';
     let stableTicks = 0;
+    const isInline = taskMeta.taskKind === 'inline_ai';
+    const minLen = isInline ? 2 : 25;
 
     setStatus('⏳ 已自动发送，正在等待 Gemini 生成完毕后自动回传 ShowWorker...');
 
@@ -591,14 +593,14 @@
         return;
       }
 
-      if (latest.length < 25) {
+      if (latest.length < minLen) {
         return;
       }
 
       if (isGeminiGenerating()) {
         lastObservedText = latest;
         stableTicks = 0;
-        setStatus(`✍️ Gemini 正在生成日报（已输出 ${latest.length} 字）...`);
+        setStatus(`✍️ Gemini 正在生成（已输出 ${latest.length} 字）...`);
         return;
       }
 
@@ -611,13 +613,15 @@
 
       if (stableTicks >= 3) {
         stopAutoReturnWatcher();
-        setStatus('🚀 生成完毕，正在自动回传日报到 ShowWorker...');
+        setStatus('🚀 生成完毕，正在自动回传到 ShowWorker...');
         const pushRes = await chrome.runtime.sendMessage({
           type: 'BRIDGE_PUSH_REPORT',
           markdown: latest,
           dateLabel: dateLabel || lastKnownDateLabel,
           sourceUrl: window.location.href,
-          autoSave: true,
+          autoSave: !isInline,
+          taskKind: taskMeta.taskKind || '',
+          requestId: taskMeta.requestId || '',
         });
         if (pushRes?.ok) {
           setStatus(`✅ 日报（约 ${latest.length} 字）已自动回传并保存至 ShowWorker！`);
@@ -739,11 +743,15 @@
       if (pending.autoSubmit) {
         await sleep(500);
         const submitted = await submitGeminiWithNetworkRetry(pending.prompt, baseline);
+        const taskMeta = {
+          taskKind: pending.taskKind || '',
+          requestId: pending.requestId || '',
+        };
         if (submitted) {
           if (pending.autoReturn) {
-            startAutoReturnWatcher(pending.dateLabel || '', baseline);
+            startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           } else {
-            setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 日报素材，完成后点击下方按钮回传。`);
+            setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 素材，完成后点击下方按钮回传。`);
           }
         } else {
           // 极端弱网未能自动确认发出时，确保素材保留在输入框并继续监听，方便用户手动补点发送后仍自动回传
@@ -751,7 +759,7 @@
             fillPromptIntoEditor(pending.prompt);
           }
           if (pending.autoReturn) {
-            startAutoReturnWatcher(pending.dateLabel || '', baseline);
+            startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           }
           setStatus(
             `⚠️ 网络较慢导致自动提交未确认成功，日报素材已保留在输入框中；网络恢复后手动点发送即可自动回传！`,

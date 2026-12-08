@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildPeriodSynthesisPrompt,
   buildWeeklySynthesisPrompt,
   extractReportTitle,
   markdownToImPlainText,
 } from '@/core/markdown/imFormatter';
+import {
+  fuzzyScoreFile,
+  tryConvertTsvToMarkdownTable,
+} from '@/core/markdown/smartPaste';
 import type { DailyConversation } from '@/core/models';
 import {
   DEFAULT_EXCLUDED_PROJECTS,
@@ -170,5 +175,64 @@ author: dev
     expect(prompt).toContain('### 日报（2026-12-01）');
     expect(prompt).toContain('### 日报（2026-12-02）');
     expect(prompt).toContain('控制在 400 字以内');
+  });
+
+  it('正确计算本月、上月与本季度日期范围并构造月报与述职合成 Prompt', () => {
+    const fixedNow = new Date(2026, 11, 8, 18, 0, 0); // 2026-12-08
+    expect(getPresetDateRange('thisMonth', fixedNow)).toEqual({
+      startDate: '2026-12-01',
+      endDate: '2026-12-08',
+    });
+    expect(getPresetDateRange('lastMonth', fixedNow)).toEqual({
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+    });
+    expect(getPresetDateRange('thisQuarter', fixedNow)).toEqual({
+      startDate: '2026-10-01',
+      endDate: '2026-12-08',
+    });
+
+    const reviewPrompt = buildPeriodSynthesisPrompt({
+      kind: 'review',
+      dateRangeLabel: '2026-10-01_2026-12-08',
+      reports: [
+        {
+          kind: 'weekly',
+          dateLabel: '2026-11-24_2026-11-28',
+          markdown: '# 工作周报\n\n## HES2\n- 完成仪表盘慢查询改造，耗时下降 65%',
+        },
+        {
+          kind: 'daily',
+          dateLabel: '2026-12-08',
+          markdown: '# 工作日报\n\n## AMI\n- 完成配对 TMU 开关上线验证',
+        },
+      ],
+    });
+    expect(reviewPrompt).toContain('# 研发工作述职与核心成果总结（2026-10-01_2026-12-08）');
+    expect(reviewPrompt).toContain('### 周报（2026-11-24_2026-11-28）');
+    expect(reviewPrompt).toContain('### 日报（2026-12-08）');
+    expect(reviewPrompt).toContain('交付结果与量化收益');
+  });
+
+  it('智能识别剪贴板 Excel/SQL TSV 表格并生成数值右对齐 GFM 表格', () => {
+    const tsv = '项目\t处理事项\t耗时(ms)\t提升比例\nHES2\t慢查询优化\t180\t65.4%\nAMI\t批量归档\t95\t42%';
+    const mdTable = tryConvertTsvToMarkdownTable(tsv);
+    expect(mdTable).not.toBeNull();
+    expect(mdTable).toContain('| 项目 | 处理事项 | 耗时(ms) | 提升比例 |');
+    expect(mdTable).toContain('| :--- | :--- | ---: | ---: |');
+    expect(mdTable).toContain('| HES2 | 慢查询优化 | 180 | 65.4% |');
+
+    // 普通多行缩进代码不应误判为表格
+    const codeSnippet = 'function demo() {\n\tconst x = 1;\n\treturn x + 2;\n}';
+    expect(tryConvertTsvToMarkdownTable(codeSnippet)).toBeNull();
+  });
+
+  it('Ctrl+P 文档模糊检索按文件名命中优先打分', () => {
+    const exactScore = fuzzyScoreFile('2026-12-08', '2026-12-08-日报.md', 'daily/2026-12-08-日报.md');
+    const pathScore = fuzzyScoreFile('daily1208', '日报.md', 'daily/2026-12-08/日报.md');
+    const missScore = fuzzyScoreFile('hes-sql', '2026-12-08-日报.md', 'daily/2026-12-08-日报.md');
+    expect(exactScore).toBeGreaterThan(pathScore);
+    expect(pathScore).toBeGreaterThan(0);
+    expect(missScore).toBe(-1);
   });
 });

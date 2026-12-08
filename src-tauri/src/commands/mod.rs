@@ -3,11 +3,14 @@ use crate::daily::generator::{
     self, DetectedGeneratorProvider, DirectGeneratePayload, DirectGenerateResult,
 };
 use crate::daily::im_webhook::{self, ImPublishPayload, ImPublishResult};
+use crate::daily::insights::{self, ActivityInsightsSummary, ArchiveReportItem};
+use crate::daily::memo::{self, QuickMemoEntry};
 use crate::daily::quota::{self, AllQuotasSummary};
 use crate::daily::{
     self, BuildDailyPromptPayload, ConversationSource, DailyConversation, DailyPromptResult,
     DailyScanResult,
 };
+use crate::tray::{self, TrayReminderConfig};
 use base64::Engine;
 use crate::storage::desktop::DesktopFsAdapter;
 use crate::storage::{
@@ -416,6 +419,10 @@ pub async fn download_and_install_release(
             }
 
             let app_for_exit = app.clone();
+            let tray_for_exit = app.state::<AppState>().tray_state.clone();
+            tray_for_exit
+                .force_quitting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(450));
                 app_for_exit.exit(0);
@@ -641,6 +648,7 @@ pub async fn daily_scan_conversations(
     end_date: String,
     sources: Vec<ConversationSource>,
     git_roots: Option<Vec<String>>,
+    workspace_root: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DailyScanResult, String> {
     let store_path = state
@@ -648,6 +656,11 @@ pub async fn daily_scan_conversations(
         .lock()
         .map(|rt| rt.gpt_store_path.clone())
         .map_err(|_| "无法访问日报服务状态".to_string())?;
+    let ws_buf = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     tauri::async_runtime::spawn_blocking(move || {
         daily::scan_all_sources(
             &start_date,
@@ -655,6 +668,7 @@ pub async fn daily_scan_conversations(
             &sources,
             &store_path,
             git_roots.as_deref(),
+            ws_buf.as_deref(),
         )
     })
     .await
@@ -744,16 +758,24 @@ pub fn daily_queue_gemini_prompt(
     auto_return: Option<bool>,
     open_browser: bool,
     target: Option<String>,
+    task_kind: Option<String>,
+    request_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<PendingGeminiPrompt, String> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() {
-        return Err("待发送的日报 Prompt 不能为空".to_string());
+        return Err("待发送的 Prompt 不能为空".to_string());
     }
     let resolved_target = match target.as_deref().map(str::trim) {
         Some("chatgpt") | Some("gpt") => "chatgpt".to_string(),
         _ => "gemini".to_string(),
     };
+    let resolved_kind = task_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("daily_report")
+        .to_string();
     let (has_existing_tab, has_live_ext) = state
         .daily_bridge
         .lock()
@@ -769,9 +791,13 @@ pub fn daily_queue_gemini_prompt(
         auto_submit,
         auto_return: auto_return.unwrap_or(auto_submit),
         reused_existing_tab: extension_delegated,
+        task_kind: Some(resolved_kind.clone()),
+        request_id: request_id.clone(),
         created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
     };
     if let Ok(mut rt) = state.daily_bridge.lock() {
+        rt.active_task_kind = Some(resolved_kind);
+        rt.active_request_id = request_id;
         rt.pending_prompt = Some(item.clone());
     }
     if open_browser && !extension_delegated {
@@ -899,14 +925,15 @@ pub async fn daily_save_report(
             return Err(format!("工作区目录不存在: {workspace_root}"));
         }
 
-        let is_weekly = report_kind
+        let kind_lower = report_kind
             .as_deref()
-            .map(|k| k.trim().eq_ignore_ascii_case("weekly"))
-            .unwrap_or(false);
-        let (sub_folder, suffix) = if is_weekly {
-            ("weekly", "周报")
-        } else {
-            ("daily", "日报")
+            .map(|k| k.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "daily".to_string());
+        let (sub_folder, suffix) = match kind_lower.as_str() {
+            "weekly" => ("weekly", "周报"),
+            "monthly" => ("monthly", "月报"),
+            "review" | "quarterly" => ("reviews", "述职总结"),
+            _ => ("daily", "日报"),
         };
 
         let target_dir = root.join(sub_folder);
@@ -936,6 +963,120 @@ pub async fn daily_save_report(
     })
     .await
     .map_err(|e| format!("保存报告任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn daily_list_memos(
+    workspace_root: String,
+    date: String,
+) -> Result<Vec<QuickMemoEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        memo::list_memos(&PathBuf::from(workspace_root), &date)
+    })
+    .await
+    .map_err(|e| format!("读取速记列表失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn daily_add_memo(
+    workspace_root: String,
+    date: String,
+    project_name: String,
+    content: String,
+) -> Result<Vec<QuickMemoEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        memo::add_memo(&PathBuf::from(workspace_root), &date, &project_name, &content)
+    })
+    .await
+    .map_err(|e| format!("保存速记失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn daily_delete_memo(
+    workspace_root: String,
+    date: String,
+    entry_id: String,
+) -> Result<Vec<QuickMemoEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        memo::delete_memo(&PathBuf::from(workspace_root), &date, &entry_id)
+    })
+    .await
+    .map_err(|e| format!("删除速记失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn daily_load_period_archives(
+    workspace_root: String,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<ArchiveReportItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        insights::load_period_archives(&PathBuf::from(workspace_root), &start_date, &end_date)
+    })
+    .await
+    .map_err(|e| format!("读取周期归档报告失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn daily_get_activity_insights(
+    workspace_root: String,
+    calendar_days_back: Option<i64>,
+    effort_start_date: String,
+    effort_end_date: String,
+    excluded_projects: Vec<String>,
+    git_roots: Option<Vec<String>>,
+) -> Result<ActivityInsightsSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        insights::collect_activity_insights(
+            &PathBuf::from(workspace_root),
+            calendar_days_back.unwrap_or(84),
+            &effort_start_date,
+            &effort_end_date,
+            &excluded_projects,
+            git_roots.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("聚合研发复盘看板失败: {e}"))?
+}
+
+#[tauri::command]
+pub fn tray_get_config(state: State<'_, AppState>) -> Result<TrayReminderConfig, String> {
+    state
+        .tray_state
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .map_err(|_| "读取托盘配置失败".to_string())
+}
+
+#[tauri::command]
+pub fn tray_save_config(
+    config: TrayReminderConfig,
+    state: State<'_, AppState>,
+) -> Result<TrayReminderConfig, String> {
+    let cfg_path = state
+        .tray_state
+        .config_path
+        .lock()
+        .map(|p| p.clone())
+        .map_err(|_| "获取托盘配置路径失败".to_string())?;
+    if !cfg_path.as_os_str().is_empty() {
+        tray::save_tray_config_to_disk(&cfg_path, &config)?;
+    }
+    if let Ok(mut guard) = state.tray_state.config.lock() {
+        *guard = config.clone();
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+pub fn app_quit_now(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state
+        .tray_state
+        .force_quitting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
 }
 
 #[tauri::command]

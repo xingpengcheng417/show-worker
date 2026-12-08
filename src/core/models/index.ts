@@ -189,8 +189,15 @@ export interface LocalMachineState {
   recentItems: RecentItem[];
 }
 
-export type ConversationSource = 'antigravity' | 'codex' | 'claude' | 'chatgpt' | 'git';
+export type ConversationSource =
+  | 'antigravity'
+  | 'codex'
+  | 'claude'
+  | 'chatgpt'
+  | 'git'
+  | 'memo';
 export type DailyTemplateId = 'project_compact' | 'project_detailed' | 'weekly_review';
+export type ReportOutputKind = 'daily' | 'weekly' | 'monthly' | 'review';
 export type DirectGeneratorProviderId =
   | 'codex_cli'
   | 'claude_cli'
@@ -344,4 +351,76 @@ export interface DailyBridgeInfo {
   hasPendingPrompt: boolean;
   lastGptSyncAt?: string | null;
   latestReport?: IncomingDailyReport | null;
+}
+
+export interface QuickMemoEntry {
+  id: string;
+  date: string;
+  time: string;
+  projectName: string;
+  content: string;
+}
+
+export interface ArchiveReportItem {
+  fileName: string;
+  filePath: string;
+  kind: 'daily' | 'weekly' | 'monthly';
+  dateLabel: string;
+  startDate: string;
+  endDate: string;
+  charCount: number;
+  coveredByWeekly: boolean;
+  markdown: string;
+}
+
+export interface CalendarDayActivity {
+  date: string;
+  isWeekday: boolean;
+  hasDailyReport: boolean;
+  dailyReportPath?: string | null;
+  dailyCharCount: number;
+  deliveredItems: number;
+  memoCount: number;
+  gitCommitCount: number;
+}
+
+export interface ProjectEffortStat {
+  projectName: string;
+  reportDays: number;
+  deliveredItems: number;
+  gitCommits: number;
+  memoItems: number;
+  score: number;
+  sharePercent: number;
+}
+
+export interface ActivityInsightsSummary {
+  startDate: string;
+  endDate: string;
+  totalReportDays: number;
+  weeklyReportCount: number;
+  missingWorkdays: string[];
+  calendarDays: CalendarDayActivity[];
+  projectEfforts: ProjectEffortStat[];
+}
+
+export interface TrayReminderConfig {
+  reminderEnabled: boolean;
+  reminderTime: string;
+  closeToTray: boolean;
+  workspaceRoot?: string | null;
+}
+
+export interface DailyReminderPayload {
+  date: string;
+  projectCount: number;
+  recordCount: number;
+}
+
+export interface InlineAiBridgeResult {
+  id: string;
+  requestId?: string | null;
+  markdown: string;
+  sourceUrl?: string | null;
+  receivedAt: string;
 }

@@ -2,6 +2,7 @@ mod commands;
 mod daily;
 mod protocol;
 mod storage;
+mod tray;
 
 use daily::bridge::{self, SharedBridgeState};
 use std::collections::HashMap;
@@ -10,12 +11,14 @@ use std::sync::Mutex;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use tauri::Emitter;
 use tauri::Manager;
+use tray::SharedTrayState;
 
 pub struct AppState {
     pub workspace_roots: Mutex<Vec<PathBuf>>,
     pub doc_paths: Mutex<HashMap<String, PathBuf>>,
     pub pending_open_file: Mutex<Option<PathBuf>>,
     pub daily_bridge: SharedBridgeState,
+    pub tray_state: SharedTrayState,
 }
 
 impl Default for AppState {
@@ -25,6 +28,7 @@ impl Default for AppState {
             doc_paths: Mutex::new(HashMap::new()),
             pending_open_file: Mutex::new(None),
             daily_bridge: bridge::new_shared_state(),
+            tray_state: tray::new_shared_tray_state(),
         }
     }
 }
@@ -77,6 +81,8 @@ pub fn run() {
                     .join("daily-bridge");
                 let res_dir = app.path().resource_dir().ok();
                 let bridge_state = app.state::<AppState>().daily_bridge.clone();
+                let tray_state = app.state::<AppState>().tray_state.clone();
+                tray::setup_desktop_tray_and_scheduler(app.handle(), tray_state, &data_dir);
                 bridge::start_bridge_server(app.handle().clone(), bridge_state, data_dir, res_dir);
             }
 
@@ -121,6 +127,14 @@ pub fn run() {
             commands::daily_generate_report,
             commands::daily_save_report,
             commands::daily_open_extension_folder,
+            commands::daily_list_memos,
+            commands::daily_add_memo,
+            commands::daily_delete_memo,
+            commands::daily_load_period_archives,
+            commands::daily_get_activity_insights,
+            commands::tray_get_config,
+            commands::tray_save_config,
+            commands::app_quit_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShowWorker application");

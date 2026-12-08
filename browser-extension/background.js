@@ -370,6 +370,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             dateLabel: message.dateLabel || '',
             sourceUrl: message.sourceUrl || '',
             autoSave: Boolean(message.autoSave),
+            taskKind: message.taskKind || undefined,
+            requestId: message.requestId || undefined,
           });
           sendResponse(res);
           return;

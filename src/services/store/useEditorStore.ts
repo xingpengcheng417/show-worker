@@ -105,7 +105,9 @@ export interface EditorState {
   platform: PlatformKind;
   workspace: Workspace | null;
   tree: FileNode[];
+  openTabs: DocumentSession[];
   session: DocumentSession | null;
+  splitSession: DocumentSession | null;
   outline: OutlineNode[];
   richBlocks: RichBlockItem[];
   searchQuery: string;
@@ -132,6 +134,13 @@ export interface EditorState {
   openExternalFile: (filePath: string) => Promise<void>;
   refreshTree: () => Promise<void>;
   openDocument: (uri: string, targetLine?: number) => Promise<void>;
+  closeTab: (uri: string) => Promise<void>;
+  closeOtherTabs: (keepUri: string) => Promise<void>;
+  openInSplitView: (uri?: string) => Promise<void>;
+  closeSplitView: () => void;
+  swapSplitPanes: () => void;
+  updateSplitBodyContent: (bodyMarkdown: string) => void;
+  updateSplitFullContent: (fullMarkdown: string) => void;
   updateBodyContent: (bodyMarkdown: string) => void;
   updateFullContent: (fullMarkdown: string) => void;
   updateFrontmatter: (frontmatterRaw: string) => void;
@@ -167,7 +176,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   platform: detectPlatform(),
   workspace: null,
   tree: [],
+  openTabs: [],
   session: null,
+  splitSession: null,
   outline: [],
   richBlocks: [],
   searchQuery: '',
@@ -244,9 +255,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       });
 
       const firstFile = findFirstMarkdown(tree);
+      const savedTabUris = (machine.openDocUris || []).filter((u) => hasUri(tree, u));
+      for (const tabUri of savedTabUris.slice(0, 8)) {
+        if (tabUri !== machine.activeDocUri) {
+          await get().openDocument(tabUri);
+        }
+      }
       const targetUri = machine.activeDocUri && hasUri(tree, machine.activeDocUri)
         ? machine.activeDocUri
-        : firstFile?.uri;
+        : savedTabUris[0] ?? firstFile?.uri;
       if (targetUri) {
         await get().openDocument(targetUri);
       }
@@ -276,12 +293,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const ws = await storageAdapter.openWorkspaceDialog();
       if (!ws) return;
       const tree = await storageAdapter.listTree(ws.rootUri);
-      set({ workspace: ws, tree, searchResults: [] });
+      set({ workspace: ws, tree, openTabs: [], splitSession: null, searchResults: [] });
       const firstFile = findFirstMarkdown(tree);
       if (firstFile) {
         await get().openDocument(firstFile.uri);
       } else {
-        set({ session: null, outline: [], richBlocks: [] });
+        set({ session: null, openTabs: [], splitSession: null, outline: [], richBlocks: [] });
       }
       get().notify(`已打开工作区：${ws.name}`);
     } catch (err) {
@@ -298,8 +315,29 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   async openDocument(uri: string, targetLine?: number) {
     const prev = get().session;
-    if (prev && prev.isDirty && prev.uri !== uri) {
-      await get().saveDocument(true);
+    if (prev && prev.isDirty && prev.uri !== uri && get().settings.autoSaveEnabled) {
+      await get().saveDocument(false);
+    }
+
+    // 若已在内存标签页池中打开且未触发磁盘冲突，直接零延迟秒切会话
+    const existingTab = get().openTabs.find((t) => t.uri === uri);
+    if (existingTab) {
+      const { body } = extractFrontmatter(existingTab.currentContent);
+      const nextMachine: LocalMachineState = {
+        ...get().machineState,
+        activeDocUri: existingTab.uri,
+        openDocUris: Array.from(new Set([...get().openTabs.map((t) => t.uri), existingTab.uri])),
+      };
+      localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
+      set({
+        session: existingTab,
+        outline: extractOutline(body),
+        richBlocks: extractRichBlocks(body),
+        machineState: nextMachine,
+        pendingRecovery: null,
+        pendingScrollLine: targetLine ?? null,
+      });
+      return;
     }
 
     try {
@@ -340,13 +378,26 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           ? snapshot
           : null;
 
+      const nextTabs = [...get().openTabs.filter((t) => t.uri !== session.uri), session];
       const nextMachine: LocalMachineState = {
         ...get().machineState,
         activeDocUri: payload.uri,
+        openDocUris: nextTabs.map((t) => t.uri),
+        recentItems: [
+          {
+            uri: payload.uri,
+            name: payload.fileName,
+            kind: 'file' as const,
+            platformOrigin: get().workspace?.platformOrigin ?? 'desktop_path',
+            lastAccessedAt: Date.now(),
+          },
+          ...(get().machineState.recentItems || []).filter((r) => r.uri !== payload.uri),
+        ].slice(0, 20),
       };
       localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
 
       set({
+        openTabs: nextTabs,
         session,
         outline: extractOutline(body),
         richBlocks: extractRichBlocks(body),
@@ -361,6 +412,242 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     } catch (err) {
       get().notify(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
     }
+  },
+
+  async closeTab(uri: string) {
+    const target = get().openTabs.find((t) => t.uri === uri);
+    if (!target) return;
+    if (target.isDirty && get().settings.autoSaveEnabled) {
+      try {
+        await storageAdapter.writeDocAtomic({
+          uri: target.uri,
+          content: target.currentContent,
+          expectedHash: target.diskHash,
+        });
+        clearRecoverySnapshot(target.uri);
+      } catch {
+        // ignore save error on tab close
+      }
+    }
+
+    const oldTabs = get().openTabs;
+    const closedIdx = oldTabs.findIndex((t) => t.uri === uri);
+    const remaining = oldTabs.filter((t) => t.uri !== uri);
+    const nextSplit = get().splitSession?.uri === uri ? null : get().splitSession;
+
+    if (remaining.length === 0) {
+      const nextMachine: LocalMachineState = {
+        ...get().machineState,
+        activeDocUri: undefined,
+        openDocUris: [],
+      };
+      localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
+      set({
+        openTabs: [],
+        session: null,
+        splitSession: null,
+        outline: [],
+        richBlocks: [],
+        machineState: nextMachine,
+      });
+      return;
+    }
+
+    const wasActive = get().session?.uri === uri;
+    const nextActive = wasActive
+      ? remaining[Math.min(closedIdx, remaining.length - 1)]
+      : get().session!;
+    const { body } = extractFrontmatter(nextActive.currentContent);
+    const nextMachine: LocalMachineState = {
+      ...get().machineState,
+      activeDocUri: nextActive.uri,
+      openDocUris: remaining.map((t) => t.uri),
+    };
+    localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
+    set({
+      openTabs: remaining,
+      session: nextActive,
+      splitSession: nextSplit,
+      outline: extractOutline(body),
+      richBlocks: extractRichBlocks(body),
+      machineState: nextMachine,
+    });
+  },
+
+  async closeOtherTabs(keepUri: string) {
+    const toClose = get().openTabs.filter((t) => t.uri !== keepUri);
+    for (const tab of toClose) {
+      if (tab.isDirty && get().settings.autoSaveEnabled) {
+        try {
+          await storageAdapter.writeDocAtomic({
+            uri: tab.uri,
+            content: tab.currentContent,
+            expectedHash: tab.diskHash,
+          });
+          clearRecoverySnapshot(tab.uri);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const kept = get().openTabs.find((t) => t.uri === keepUri);
+    if (!kept) return;
+    const { body } = extractFrontmatter(kept.currentContent);
+    const nextSplit = get().splitSession?.uri === keepUri ? get().splitSession : null;
+    const nextMachine: LocalMachineState = {
+      ...get().machineState,
+      activeDocUri: kept.uri,
+      openDocUris: [kept.uri],
+    };
+    localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
+    set({
+      openTabs: [kept],
+      session: kept,
+      splitSession: nextSplit,
+      outline: extractOutline(body),
+      richBlocks: extractRichBlocks(body),
+      machineState: nextMachine,
+    });
+  },
+
+  async openInSplitView(uri?: string) {
+    const targetUri =
+      uri ||
+      get().openTabs.find((t) => t.uri !== get().session?.uri)?.uri ||
+      get().session?.uri;
+    if (!targetUri) return;
+
+    const existing = get().openTabs.find((t) => t.uri === targetUri);
+    if (existing) {
+      set({ splitSession: existing });
+      return;
+    }
+
+    try {
+      const payload = await storageAdapter.readDoc(targetUri);
+      const { frontmatterRaw, body } = extractFrontmatter(payload.content);
+      const viewMode: ViewMode = payload.isLargeFile ? 'source' : 'wysiwyg';
+      const splitDoc: DocumentSession = {
+        docId: makeDocId(payload.uri),
+        uri: payload.uri,
+        fileName: payload.fileName,
+        diskHash: payload.diskHash,
+        savedContent: payload.content,
+        currentContent: payload.content,
+        isDirty: false,
+        syncConflict: 'none',
+        eol: payload.eol,
+        encoding: payload.encoding,
+        frontmatterRaw,
+        viewMode,
+        cursorAnchor: { pmPos: 0, line: 1, column: 1, blockIndex: 0, scrollTopRatio: 0 },
+        stats: computeDocumentStats(body),
+        lastSavedAt: Date.now(),
+        isLargeFile: payload.isLargeFile,
+      };
+      const nextTabs = [...get().openTabs.filter((t) => t.uri !== splitDoc.uri), splitDoc];
+      set({ openTabs: nextTabs, splitSession: splitDoc });
+    } catch (err) {
+      get().notify(`打开分屏文档失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+
+  closeSplitView() {
+    set({ splitSession: null });
+  },
+
+  swapSplitPanes() {
+    const { session, splitSession } = get();
+    if (!session || !splitSession) return;
+    const { body } = extractFrontmatter(splitSession.currentContent);
+    set({
+      session: splitSession,
+      splitSession: session,
+      outline: extractOutline(body),
+      richBlocks: extractRichBlocks(body),
+    });
+  },
+
+  updateSplitBodyContent(bodyMarkdown: string) {
+    const { splitSession, session, openTabs, settings } = get();
+    if (!splitSession) return;
+    const normalizedBody = normalizeToLf(bodyMarkdown);
+    const full = combineFrontmatter(splitSession.frontmatterRaw, normalizedBody, splitSession.eol);
+    if (full === splitSession.currentContent) return;
+
+    const updated: DocumentSession = {
+      ...splitSession,
+      currentContent: full,
+      isDirty: full !== splitSession.savedContent,
+      stats: computeDocumentStats(normalizedBody),
+    };
+    const sameAsMain = session?.uri === updated.uri;
+    set({
+      splitSession: updated,
+      session: sameAsMain ? updated : session,
+      openTabs: openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+      ...(sameAsMain
+        ? {
+            outline: extractOutline(normalizedBody),
+            richBlocks: extractRichBlocks(normalizedBody),
+          }
+        : {}),
+    });
+
+    if (settings.autoSaveEnabled && updated.isDirty) {
+      setTimeout(() => {
+        const cur = get().openTabs.find((t) => t.uri === updated.uri);
+        if (cur && cur.isDirty) {
+          void storageAdapter
+            .writeDocAtomic({
+              uri: cur.uri,
+              content: cur.currentContent,
+              expectedHash: cur.diskHash,
+            })
+            .then((res) => {
+              const saved: DocumentSession = {
+                ...cur,
+                diskHash: res.diskHash,
+                savedContent: cur.currentContent,
+                isDirty: false,
+                lastSavedAt: res.savedAt,
+              };
+              set((st) => ({
+                openTabs: st.openTabs.map((t) => (t.uri === saved.uri ? saved : t)),
+                splitSession: st.splitSession?.uri === saved.uri ? saved : st.splitSession,
+                session: st.session?.uri === saved.uri ? saved : st.session,
+              }));
+            })
+            .catch(() => undefined);
+        }
+      }, settings.autoSaveDelayMs);
+    }
+  },
+
+  updateSplitFullContent(fullMarkdown: string) {
+    const { splitSession, session, openTabs } = get();
+    if (!splitSession) return;
+    const full = applyLineEnding(fullMarkdown, splitSession.eol);
+    const { frontmatterRaw, body } = extractFrontmatter(full);
+    const updated: DocumentSession = {
+      ...splitSession,
+      frontmatterRaw,
+      currentContent: full,
+      isDirty: full !== splitSession.savedContent,
+      stats: computeDocumentStats(body),
+    };
+    const sameAsMain = session?.uri === updated.uri;
+    set({
+      splitSession: updated,
+      session: sameAsMain ? updated : session,
+      openTabs: openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+      ...(sameAsMain
+        ? {
+            outline: extractOutline(body),
+            richBlocks: extractRichBlocks(body),
+          }
+        : {}),
+    });
   },
 
   updateBodyContent(bodyMarkdown: string) {
@@ -378,11 +665,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       stats: computeDocumentStats(normalizedBody),
     };
 
-    set({
+    set((state) => ({
       session: updated,
+      openTabs: state.openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+      splitSession:
+        state.splitSession?.uri === updated.uri ? updated : state.splitSession,
       outline: extractOutline(normalizedBody),
       richBlocks: extractRichBlocks(normalizedBody),
-    });
+    }));
 
     scheduleDraftAndAutoSave(updated, settings, () => {
       void get().saveDocument(false);
@@ -404,11 +694,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       stats: computeDocumentStats(body),
     };
 
-    set({
+    set((state) => ({
       session: updated,
+      openTabs: state.openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+      splitSession:
+        state.splitSession?.uri === updated.uri ? updated : state.splitSession,
       outline: extractOutline(body),
       richBlocks: extractRichBlocks(body),
-    });
+    }));
 
     scheduleDraftAndAutoSave(updated, settings, () => {
       void get().saveDocument(false);
@@ -429,7 +722,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       isDirty,
     };
 
-    set({ session: updated });
+    set((state) => ({
+      session: updated,
+      openTabs: state.openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+      splitSession:
+        state.splitSession?.uri === updated.uri ? updated : state.splitSession,
+    }));
     scheduleDraftAndAutoSave(updated, settings, () => {
       void get().saveDocument(false);
     });
@@ -447,19 +745,29 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         expectedHash: session.diskHash,
       });
       clearRecoverySnapshot(session.uri);
-      set((state) => ({
-        session:
+      set((state) => {
+        const nextSaved =
           state.session && state.session.uri === session.uri
             ? {
                 ...state.session,
                 diskHash: result.diskHash,
                 savedContent: state.session.currentContent,
                 isDirty: false,
-                syncConflict: 'none',
+                syncConflict: 'none' as const,
                 lastSavedAt: result.savedAt,
               }
-            : state.session,
-      }));
+            : state.session;
+        return {
+          session: nextSaved,
+          openTabs: state.openTabs.map((t) =>
+            t.uri === session.uri && nextSaved ? nextSaved : t,
+          ),
+          splitSession:
+            state.splitSession?.uri === session.uri && nextSaved
+              ? nextSaved
+              : state.splitSession,
+        };
+      });
       if (force) {
         get().notify(`已保存：${session.fileName}`);
       }
@@ -495,6 +803,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (!newName.trim()) return;
     try {
       const renamed = await storageAdapter.renameNode(uri, newName.trim());
+      set((st) => ({
+        openTabs: st.openTabs.filter((t) => t.uri !== uri),
+        splitSession: st.splitSession?.uri === uri ? null : st.splitSession,
+      }));
       await get().refreshTree();
       if (get().session?.uri === uri) {
         await get().openDocument(renamed.uri);
@@ -510,12 +822,23 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       await storageAdapter.deleteNode(uri);
       clearRecoverySnapshot(uri);
       await get().refreshTree();
+      if (get().openTabs.some((t) => t.uri === uri)) {
+        set((st) => ({
+          openTabs: st.openTabs.filter((t) => t.uri !== uri),
+          splitSession: st.splitSession?.uri === uri ? null : st.splitSession,
+        }));
+      }
       if (get().session?.uri === uri) {
-        const nextFile = findFirstMarkdown(get().tree);
-        if (nextFile) {
-          await get().openDocument(nextFile.uri);
+        const fallbackTab = get().openTabs[0];
+        if (fallbackTab) {
+          await get().openDocument(fallbackTab.uri);
         } else {
-          set({ session: null, outline: [], richBlocks: [] });
+          const nextFile = findFirstMarkdown(get().tree);
+          if (nextFile) {
+            await get().openDocument(nextFile.uri);
+          } else {
+            set({ session: null, outline: [], richBlocks: [] });
+          }
         }
       }
       get().notify('已删除文件');
@@ -530,10 +853,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const nextMode: ViewMode =
       target ?? (session.viewMode === 'wysiwyg' ? 'source' : 'wysiwyg');
     if (nextMode === session.viewMode) return;
-    set({
-      session: { ...session, viewMode: nextMode },
+    const updated = { ...session, viewMode: nextMode };
+    set((state) => ({
+      session: updated,
+      openTabs: state.openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
       slashMenuOpen: false,
-    });
+    }));
     get().notify(nextMode === 'source' ? '已切换至源码视图' : '已切换至所见即所得');
   },
 

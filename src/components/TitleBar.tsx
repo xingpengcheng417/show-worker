@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BarChart3,
   ChevronDown,
   ClipboardCopy,
   Code2,
@@ -13,6 +14,7 @@ import {
   Info,
   Maximize2,
   Minus,
+  NotebookPen,
   PanelLeft,
   Plus,
   Printer,
@@ -48,6 +50,8 @@ interface TitleBarProps {
   onToggleFocus: () => void;
   onToggleTypewriter: () => void;
   onChangeTheme: (theme: ThemeId) => void;
+  onOpenQuickMemo: () => void;
+  onOpenInsights: () => void;
   onOpenDailyReport: () => void;
   onOpenAbout: () => void;
 }
@@ -73,6 +77,8 @@ export function TitleBar({
   onToggleFocus,
   onToggleTypewriter,
   onChangeTheme,
+  onOpenQuickMemo,
+  onOpenInsights,
   onOpenDailyReport,
   onOpenAbout,
 }: TitleBarProps) {
@@ -405,6 +411,36 @@ export function TitleBar({
           <option value="night-slate">深夜黑</option>
           <option value="system">跟随系统</option>
         </select>
+
+        <button
+          type="button"
+          onClick={onOpenQuickMemo}
+          className="flex items-center gap-1 px-2 py-1 rounded-md text-xs font-medium border cursor-pointer hover:opacity-85"
+          style={{
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)',
+            backgroundColor: 'var(--bg-canvas)',
+          }}
+          title="随手记录线下会议/排查结论（Ctrl+Shift+M），生成日报时作为最高优事实自动融合"
+        >
+          <NotebookPen className="w-3.5 h-3.5 text-amber-500" />
+          <span className="hidden lg:inline">速记</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenInsights}
+          className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-md text-xs border cursor-pointer hover:opacity-85"
+          style={{
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-primary)',
+            backgroundColor: 'var(--bg-canvas)',
+          }}
+          title="打开研发打卡日历热力图（一键补写漏写日报）与项目精力分布看板"
+        >
+          <BarChart3 className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+          <span className="hidden xl:inline">看板</span>
+        </button>
 
         <button
           type="button"

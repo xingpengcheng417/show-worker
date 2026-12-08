@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
+  Bell,
   CalendarRange,
   Check,
   ChevronDown,
@@ -13,6 +15,7 @@ import {
   Gauge,
   GitBranch,
   Loader2,
+  NotebookPen,
   Pencil,
   Plug,
   RefreshCw,
@@ -22,9 +25,10 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { buildWeeklySynthesisPrompt } from '@/core/markdown/imFormatter';
+import { buildPeriodSynthesisPrompt } from '@/core/markdown/imFormatter';
 import type {
   AllQuotasSummary,
+  ArchiveReportItem,
   ConversationSource,
   DailyBridgeInfo,
   DailyConversation,
@@ -35,8 +39,9 @@ import type {
   DirectGeneratorProviderId,
   IncomingDailyReport,
   ProviderQuotaInfo,
-  SavedDailyReportItem,
+  ReportOutputKind,
   SourceScanStat,
+  TrayReminderConfig,
 } from '@/core/models';
 import {
   DEFAULT_EXCLUDED_PROJECTS,
@@ -49,13 +54,15 @@ import {
   getDailyQuotas,
   getDefaultGitRoots,
   getPresetDateRange,
+  getTrayReminderConfig,
   groupConversationsByProject,
   isNonWorkConversation,
-  loadSavedDailyReports,
+  loadPeriodArchives,
   openExtensionFolder,
   openWebTargetFallback,
   queueWebPrompt,
   saveDailyReport,
+  saveTrayReminderConfig,
   scanDailyConversations,
   type DatePreset,
 } from '@/services/daily/dailyService';
@@ -97,6 +104,11 @@ interface DailyReportModalProps {
   workspaceRoot?: string;
   incomingReport: IncomingDailyReport | null;
   gptSyncVersion: number;
+  memoVersion?: number;
+  backfillDate?: string | null;
+  onConsumedBackfillDate?: () => void;
+  onOpenQuickMemo?: () => void;
+  onOpenInsights?: () => void;
   onClose: () => void;
   onClearIncomingReport: () => void;
   onSavedReport: (filePath: string) => Promise<void>;
@@ -112,7 +124,8 @@ const DEFAULT_REDACTION: DailyRedactionConfig = {
   customKeywords: [],
 };
 
-const PRIMARY_SOURCES: Array<'antigravity' | 'codex' | 'claude' | 'git'> = [
+const PRIMARY_SOURCES: Array<'memo' | 'antigravity' | 'codex' | 'claude' | 'git'> = [
+  'memo',
   'antigravity',
   'codex',
   'claude',
@@ -184,6 +197,9 @@ function loadSavedGitRoots(): string[] | null {
 }
 
 function sourceBadgeStyle(source: ConversationSource): { label: string; bg: string; color: string } {
+  if (source === 'memo') {
+    return { label: '今日速记', bg: 'rgba(245, 158, 11, 0.16)', color: '#d97706' };
+  }
   if (source === 'antigravity') {
     return { label: 'Antigravity', bg: 'rgba(37, 99, 235, 0.14)', color: '#2563eb' };
   }
@@ -191,7 +207,7 @@ function sourceBadgeStyle(source: ConversationSource): { label: string; bg: stri
     return { label: 'Codex', bg: 'rgba(124, 58, 237, 0.14)', color: '#7c3aed' };
   }
   if (source === 'claude') {
-    return { label: 'Claude', bg: 'rgba(217, 119, 6, 0.14)', color: '#d97706' };
+    return { label: 'Claude', bg: 'rgba(217, 119, 6, 0.14)', color: '#b45309' };
   }
   if (source === 'git') {
     return { label: 'Git 提交', bg: 'rgba(16, 185, 129, 0.14)', color: '#059669' };
@@ -336,6 +352,11 @@ export function DailyReportModal({
   workspaceRoot,
   incomingReport,
   gptSyncVersion,
+  memoVersion = 0,
+  backfillDate,
+  onConsumedBackfillDate,
+  onOpenQuickMemo,
+  onOpenInsights,
   onClose,
   onClearIncomingReport,
   onSavedReport,
@@ -347,8 +368,9 @@ export function DailyReportModal({
   const [endDate, setEndDate] = useState(initialToday.endDate);
   const [activePreset, setActivePreset] = useState<DatePreset | 'custom'>('today');
   const [enabledSources, setEnabledSources] = useState<
-    Record<'antigravity' | 'codex' | 'claude' | 'git', boolean>
+    Record<'memo' | 'antigravity' | 'codex' | 'claude' | 'git', boolean>
   >({
+    memo: true,
     antigravity: true,
     codex: true,
     claude: true,
@@ -366,9 +388,21 @@ export function DailyReportModal({
   const [reportMode, setReportMode] = useState<'daily_from_sources' | 'weekly_from_saved'>(
     'daily_from_sources',
   );
-  const [savedReports, setSavedReports] = useState<SavedDailyReportItem[]>([]);
+  const [periodSynthKind, setPeriodSynthKind] = useState<'weekly' | 'monthly' | 'review'>(
+    'weekly',
+  );
+  const [preferWeeklyRollup, setPreferWeeklyRollup] = useState(false);
+  const [savedReports, setSavedReports] = useState<ArchiveReportItem[]>([]);
   const [selectedSavedPaths, setSelectedSavedPaths] = useState<Set<string>>(new Set());
   const [loadingSavedReports, setLoadingSavedReports] = useState(false);
+
+  const [showReminderPanel, setShowReminderPanel] = useState(false);
+  const [trayConfig, setTrayConfig] = useState<TrayReminderConfig>({
+    closeToTray: true,
+    reminderEnabled: false,
+    reminderTime: '17:50',
+    workspaceRoot: workspaceRoot ?? '',
+  });
 
   const [scanning, setScanning] = useState(false);
   const [conversations, setConversations] = useState<DailyConversation[]>([]);
@@ -432,6 +466,7 @@ export function DailyReportModal({
 
   const activeSourceList = useMemo<ConversationSource[]>(() => {
     const out: ConversationSource[] = [];
+    if (enabledSources.memo) out.push('memo');
     if (enabledSources.antigravity) out.push('antigravity');
     if (enabledSources.codex) out.push('codex');
     if (enabledSources.claude) out.push('claude');
@@ -444,10 +479,29 @@ export function DailyReportModal({
     [savedReports, selectedSavedPaths],
   );
 
-  const isWeeklyOutput =
-    reportMode === 'weekly_from_saved' || templateId === 'weekly_review';
-  const reportKindLabel = isWeeklyOutput ? '周报' : '日报';
-  const reportFolderLabel = isWeeklyOutput ? 'weekly' : 'daily';
+  const effectiveOutputKind: ReportOutputKind =
+    reportMode === 'weekly_from_saved'
+      ? periodSynthKind
+      : templateId === 'weekly_review'
+        ? 'weekly'
+        : 'daily';
+  const isWeeklyOutput = effectiveOutputKind !== 'daily';
+  const reportKindLabel =
+    effectiveOutputKind === 'monthly'
+      ? '月报'
+      : effectiveOutputKind === 'review'
+        ? '述职总结'
+        : effectiveOutputKind === 'weekly'
+          ? '周报'
+          : '日报';
+  const reportFolderLabel =
+    effectiveOutputKind === 'monthly'
+      ? 'monthly'
+      : effectiveOutputKind === 'review'
+        ? 'reviews'
+        : effectiveOutputKind === 'weekly'
+          ? 'weekly'
+          : 'daily';
 
   const groupedProjects = useMemo(
     () => groupConversationsByProject(conversations, projectOverrides),
@@ -634,6 +688,22 @@ export function DailyReportModal({
     [hasCustomGitRoots, gitRoots],
   );
 
+  const pickDefaultArchivePaths = useCallback(
+    (items: ArchiveReportItem[], useWeeklyRollup: boolean): Set<string> => {
+      if (useWeeklyRollup && items.some((i) => i.kind === 'weekly')) {
+        return new Set(
+          items.filter((i) => !i.coveredByWeekly).map((i) => i.filePath),
+        );
+      }
+      const dailyOnly = items.filter((i) => i.kind === 'daily');
+      if (dailyOnly.length > 0) {
+        return new Set(dailyOnly.map((i) => i.filePath));
+      }
+      return new Set(items.map((i) => i.filePath));
+    },
+    [],
+  );
+
   const runScan = useCallback(async () => {
     const seq = ++scanSeqRef.current;
     if (activeSourceList.length === 0) {
@@ -650,6 +720,7 @@ export function DailyReportModal({
         endDate,
         activeSourceList,
         customGitRootsParam,
+        workspaceRoot,
       );
       if (seq !== scanSeqRef.current) return;
       setConversations(res.conversations);
@@ -675,7 +746,7 @@ export function DailyReportModal({
         setScanning(false);
       }
     }
-  }, [activeSourceList, customGitRootsParam, endDate, onNotify, startDate]);
+  }, [activeSourceList, customGitRootsParam, endDate, onNotify, startDate, workspaceRoot]);
 
   const runLoadSavedReports = useCallback(async () => {
     if (!workspaceRoot) {
@@ -685,15 +756,39 @@ export function DailyReportModal({
     }
     setLoadingSavedReports(true);
     try {
-      const items = await loadSavedDailyReports(workspaceRoot, startDate, endDate);
+      const items = await loadPeriodArchives(workspaceRoot, startDate, endDate);
       setSavedReports(items);
-      setSelectedSavedPaths(new Set(items.map((i) => i.filePath)));
+      setSelectedSavedPaths(pickDefaultArchivePaths(items, preferWeeklyRollup));
     } catch (err) {
-      onNotify(`读取历史日报失败：${err instanceof Error ? err.message : String(err)}`);
+      onNotify(`读取历史归档失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoadingSavedReports(false);
     }
-  }, [endDate, onNotify, startDate, workspaceRoot]);
+  }, [endDate, onNotify, pickDefaultArchivePaths, preferWeeklyRollup, startDate, workspaceRoot]);
+
+  useEffect(() => {
+    if (!open || !backfillDate) return;
+    setReportMode('daily_from_sources');
+    setActivePreset('custom');
+    setStartDate(backfillDate);
+    setEndDate(backfillDate);
+    onConsumedBackfillDate?.();
+  }, [open, backfillDate, onConsumedBackfillDate]);
+
+  useEffect(() => {
+    if (!open) return;
+    void getTrayReminderConfig()
+      .then((cfg) => {
+        const mergedRoot = cfg.workspaceRoot || workspaceRoot || '';
+        setTrayConfig({ ...cfg, workspaceRoot: mergedRoot });
+        if (workspaceRoot && cfg.workspaceRoot !== workspaceRoot && cfg.reminderEnabled) {
+          void saveTrayReminderConfig({ ...cfg, workspaceRoot });
+        }
+      })
+      .catch(() => {
+        // ignore in web preview
+      });
+  }, [open, workspaceRoot]);
 
   useEffect(() => {
     if (!open || gitRootsLoaded) return;
@@ -722,7 +817,7 @@ export function DailyReportModal({
     } else {
       void runScan();
     }
-  }, [open, reportMode, runScan, runLoadSavedReports, gptSyncVersion]);
+  }, [open, reportMode, runScan, runLoadSavedReports, gptSyncVersion, memoVersion]);
 
   useEffect(() => {
     if (!incomingReport || incomingReport.id === lastHandledReportId) return;
@@ -734,9 +829,8 @@ export function DailyReportModal({
 
     if ((incomingReport.autoSave || genPrefs.autoSaveAfterGenerate) && workspaceRoot) {
       const targetLabel = incomingReport.dateLabel || dateLabel;
-      const kind = isWeeklyOutput ? 'weekly' : 'daily';
       setSavingReport(true);
-      void saveDailyReport(workspaceRoot, targetLabel, incomingReport.markdown, kind)
+      void saveDailyReport(workspaceRoot, targetLabel, incomingReport.markdown, effectiveOutputKind)
         .then(async (savedPath) => {
           onClearIncomingReport();
           await onSavedReport(savedPath);
@@ -754,7 +848,7 @@ export function DailyReportModal({
     genPrefs.autoSaveAfterGenerate,
     workspaceRoot,
     dateLabel,
-    isWeeklyOutput,
+    effectiveOutputKind,
     reportFolderLabel,
     reportKindLabel,
     onClearIncomingReport,
@@ -772,21 +866,22 @@ export function DailyReportModal({
         setBuildingPrompt(false);
         return;
       }
-      const weeklyPrompt = buildWeeklySynthesisPrompt({
+      const periodPrompt = buildPeriodSynthesisPrompt({
+        kind: periodSynthKind,
         dateRangeLabel: dateLabel,
         reports: selectedSavedReportItems,
         customInstruction,
       });
       setPromptResult({
-        prompt: weeklyPrompt,
-        charCount: weeklyPrompt.length,
+        prompt: periodPrompt,
+        charCount: periodPrompt.length,
         projectCount: selectedSavedReportItems.length,
         conversationCount: selectedSavedReportItems.length,
         totalRedactions: 0,
         redactionBreakdown: [],
         truncated: false,
       });
-      setPromptText(weeklyPrompt);
+      setPromptText(periodPrompt);
       setBuildingPrompt(false);
       return;
     }
@@ -824,6 +919,7 @@ export function DailyReportModal({
   }, [
     open,
     reportMode,
+    periodSynthKind,
     selectedSavedReportItems,
     dateLabel,
     templateId,
@@ -934,20 +1030,59 @@ export function DailyReportModal({
     }
   };
 
+  const handleUpdateTrayConfig = async (patch: Partial<TrayReminderConfig>) => {
+    const next: TrayReminderConfig = {
+      ...trayConfig,
+      ...patch,
+      workspaceRoot: workspaceRoot ?? trayConfig.workspaceRoot,
+    };
+    setTrayConfig(next);
+    try {
+      const saved = await saveTrayReminderConfig(next);
+      setTrayConfig(saved);
+    } catch (err) {
+      onNotify(`保存提醒与托盘配置失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSwitchPeriodSynthKind = (kind: 'weekly' | 'monthly' | 'review') => {
+    setPeriodSynthKind(kind);
+    const nextRollup = kind !== 'weekly';
+    setPreferWeeklyRollup(nextRollup);
+    if (kind === 'weekly') {
+      applyPreset('thisWeek');
+    } else if (kind === 'monthly') {
+      applyPreset('thisMonth');
+    } else {
+      applyPreset('thisQuarter');
+    }
+  };
+
+  const handleTogglePreferWeeklyRollup = (checked: boolean) => {
+    setPreferWeeklyRollup(checked);
+    setSelectedSavedPaths(pickDefaultArchivePaths(savedReports, checked));
+  };
+
   const handleToggleWeeklyMode = () => {
     if (reportMode === 'weekly_from_saved') {
       setReportMode('daily_from_sources');
       return;
     }
     if (!workspaceRoot) {
-      onNotify('请先在主界面打开保存日报的工作区文件夹，再汇总已有日报合周报');
+      onNotify('请先在主界面打开保存日报的工作区文件夹，再汇总已有归档合成周报/月报/述职');
       return;
     }
     if (startDate === endDate) {
-      const week = getPresetDateRange('thisWeek');
-      setActivePreset('thisWeek');
-      setStartDate(week.startDate);
-      setEndDate(week.endDate);
+      const targetPreset: DatePreset =
+        periodSynthKind === 'monthly'
+          ? 'thisMonth'
+          : periodSynthKind === 'review'
+            ? 'thisQuarter'
+            : 'thisWeek';
+      const range = getPresetDateRange(targetPreset);
+      setActivePreset(targetPreset);
+      setStartDate(range.startDate);
+      setEndDate(range.endDate);
     }
     setReportMode('weekly_from_saved');
   };
@@ -1025,7 +1160,7 @@ export function DailyReportModal({
           workspaceRoot,
           dateLabel,
           res.markdown,
-          isWeeklyOutput ? 'weekly' : 'daily',
+          effectiveOutputKind,
         );
         onClearIncomingReport();
         await onSavedReport(savedPath);
@@ -1133,7 +1268,7 @@ export function DailyReportModal({
         workspaceRoot,
         dateLabel,
         reportDraft,
-        isWeeklyOutput ? 'weekly' : 'daily',
+        effectiveOutputKind,
       );
       onClearIncomingReport();
       await onSavedReport(savedPath);
@@ -1202,14 +1337,70 @@ export function DailyReportModal({
               <Sparkles className="w-4 h-4" />
             </span>
             <div>
-              <div className="font-semibold text-sm leading-tight">AI 日报与周报工作台</div>
+              <div className="font-semibold text-sm leading-tight">AI 日报与周期述职工作台</div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                AI 对话 + 本地 Git 提交联动 · 已有日报一键合周报 · 办公 IM 与日报系统一键投递
+                今日速记 + AI 对话 + Git 提交联动 · 周报/月报/晋升述职一键合成 · 办公 IM 一键投递
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onOpenQuickMemo && (
+              <button
+                type="button"
+                onClick={onOpenQuickMemo}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-canvas)',
+                }}
+                title="随手记一条今日会议/线下排查速记（Ctrl+Shift+M）"
+              >
+                <NotebookPen className="w-3.5 h-3.5 text-amber-500" />
+                <span>随手速记</span>
+              </button>
+            )}
+
+            {onOpenInsights && (
+              <button
+                type="button"
+                onClick={onOpenInsights}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-canvas)',
+                }}
+                title="查看 12 周打卡热力图、漏写补写与项目精力分布"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-emerald-600" />
+                <span>复盘看板</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowReminderPanel((v) => !v)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85"
+              style={{
+                borderColor:
+                  trayConfig.reminderEnabled || showReminderPanel
+                    ? 'var(--accent-primary)'
+                    : 'var(--border-subtle)',
+                backgroundColor: showReminderPanel ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+              }}
+              title="配置系统托盘常驻与工作日下班前日报定时提醒"
+            >
+              <Bell
+                className="w-3.5 h-3.5"
+                style={{
+                  color: trayConfig.reminderEnabled ? '#f59e0b' : 'var(--text-muted)',
+                }}
+              />
+              <span>
+                {trayConfig.reminderEnabled ? `提醒 ${trayConfig.reminderTime}` : '定时提醒'}
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={() => setShowQuotasBar((v) => !v)}
@@ -1338,19 +1529,77 @@ export function DailyReportModal({
           </div>
         )}
 
+        {/* 系统托盘常驻与工作日定时提醒面板 */}
+        {showReminderPanel && (
+          <div
+            className="px-4 py-2.5 border-b text-xs flex flex-wrap items-center justify-between gap-3 shrink-0"
+            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-code)' }}
+          >
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-1.5 cursor-pointer font-medium">
+                <input
+                  type="checkbox"
+                  checked={trayConfig.reminderEnabled}
+                  onChange={(e) =>
+                    void handleUpdateTrayConfig({ reminderEnabled: e.target.checked })
+                  }
+                  className="accent-blue-600 cursor-pointer"
+                />
+                <span>开启下班前日报自动预热提醒</span>
+              </label>
+
+              <label className="flex items-center gap-1.5">
+                <span style={{ color: 'var(--text-muted)' }}>工作日提醒时间（周一至周五）：</span>
+                <input
+                  type="time"
+                  value={trayConfig.reminderTime}
+                  onChange={(e) =>
+                    void handleUpdateTrayConfig({ reminderTime: e.target.value || '17:50' })
+                  }
+                  className="px-2 py-0.5 rounded border text-xs font-editor-mono"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                  }}
+                />
+              </label>
+            </div>
+
+            <label
+              className="flex items-center gap-1.5 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+              title="开启后点击窗口右上角关闭按钮将最小化到右下角系统托盘，随时可通过托盘菜单记速记或接提醒"
+            >
+              <input
+                type="checkbox"
+                checked={trayConfig.closeToTray}
+                onChange={(e) => void handleUpdateTrayConfig({ closeToTray: e.target.checked })}
+                className="accent-blue-600 cursor-pointer"
+              />
+              <span>关闭主窗口时最小化常驻到系统托盘</span>
+            </label>
+          </div>
+        )}
+
         {/* 日期与数据源过滤工具条 */}
         <div
           className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                ['today', '今天'],
-                ['yesterday', '昨天'],
-                ['thisWeek', '本周'],
-                ['last7days', '近 7 天'],
-              ] as [DatePreset, string][]
+            {(reportMode === 'weekly_from_saved'
+              ? ([
+                  ['thisWeek', '本周'],
+                  ['thisMonth', '本月'],
+                  ['lastMonth', '上月'],
+                  ['thisQuarter', '本季度'],
+                ] as [DatePreset, string][])
+              : ([
+                  ['today', '今天'],
+                  ['yesterday', '昨天'],
+                  ['thisWeek', '本周'],
+                  ['last7days', '近 7 天'],
+                ] as [DatePreset, string][])
             ).map(([preset, label]) => (
               <button
                 key={preset}
@@ -1414,11 +1663,13 @@ export function DailyReportModal({
                     }
                   : { borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }
               }
-              title="读取工作区 daily/ 目录下已保存的日报直接合并提炼周报，无需重扫海量原始对话"
+              title="读取工作区 daily/ 与 weekly/ 目录下已保存归档，一键合成周报、月度总结或季度晋升述职"
             >
               <CalendarRange className="w-3.5 h-3.5" />
               <span>
-                {reportMode === 'weekly_from_saved' ? '← 返回对话/Git采集' : '汇总已有日报合周报'}
+                {reportMode === 'weekly_from_saved'
+                  ? '← 返回对话/Git采集'
+                  : '周报 / 月报 / 季度述职合成'}
               </span>
             </button>
           </div>
@@ -1568,29 +1819,79 @@ export function DailyReportModal({
             {reportMode === 'weekly_from_saved' ? (
               <>
                 <div
-                  className="px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0"
+                  className="px-3.5 py-2 border-b space-y-2 shrink-0"
                   style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-sidebar)' }}
                 >
-                  <span className="font-semibold">
-                    已有日报（已选 {selectedSavedReportItems.length}/{savedReports.length} 篇）
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSavedPaths(new Set(savedReports.map((r) => r.filePath)))}
-                      className="underline cursor-pointer"
-                      style={{ color: 'var(--accent-primary)' }}
+                  <div className="flex items-center justify-between gap-2">
+                    <div
+                      className="inline-flex rounded-lg border p-0.5"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
                     >
-                      全选
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSavedPaths(new Set())}
-                      className="underline cursor-pointer"
+                      {(
+                        [
+                          ['weekly', '周报合成'],
+                          ['monthly', '月度总结'],
+                          ['review', '季度晋升述职'],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => handleSwitchPeriodSynthKind(k)}
+                          className="px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer"
+                          style={
+                            periodSynthKind === k
+                              ? {
+                                  backgroundColor: 'var(--accent-primary)',
+                                  color: 'var(--accent-fg)',
+                                }
+                              : { color: 'var(--text-muted)' }
+                          }
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedSavedPaths(new Set(savedReports.map((r) => r.filePath)))
+                        }
+                        className="underline cursor-pointer"
+                        style={{ color: 'var(--accent-primary)' }}
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSavedPaths(new Set())}
+                        className="underline cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold">
+                      历史归档（已选 {selectedSavedReportItems.length}/{savedReports.length} 篇）
+                    </span>
+                    <label
+                      className="flex items-center gap-1 cursor-pointer"
                       style={{ color: 'var(--text-muted)' }}
+                      title="合月报/季度述职时，若某周已有周报，自动跳过已被周报覆盖的散装日报以节省字数并消除重复"
                     >
-                      清空
-                    </button>
+                      <input
+                        type="checkbox"
+                        checked={preferWeeklyRollup}
+                        onChange={(e) => handleTogglePreferWeeklyRollup(e.target.checked)}
+                        className="accent-blue-600 cursor-pointer"
+                      />
+                      <span>优先用周报代替已覆盖日报</span>
+                    </label>
                   </div>
                 </div>
 
@@ -1601,15 +1902,16 @@ export function DailyReportModal({
                       style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
                     >
                       <p className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                        在所选范围（{dateLabel}）的 daily/ 目录下未找到已保存的日报
+                        在所选范围（{dateLabel}）的 daily/ 与 weekly/ 目录下未找到历史归档
                       </p>
                       <p>
-                        可点击上方「本周」或「近 7 天」扩大范围，或切回「返回对话/Git采集」直接用周报模板生成。
+                        可点击上方「本月 / 上月 / 本季度」切换范围，或切回「返回对话/Git采集」生成日报。
                       </p>
                     </div>
                   ) : (
                     savedReports.map((item) => {
                       const checked = selectedSavedPaths.has(item.filePath);
+                      const isWeeklyItem = item.kind === 'weekly';
                       return (
                         <label
                           key={item.filePath}
@@ -1621,7 +1923,7 @@ export function DailyReportModal({
                           }}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
                               <input
                                 type="checkbox"
                                 checked={checked}
@@ -1629,15 +1931,33 @@ export function DailyReportModal({
                                 className="accent-blue-600 cursor-pointer shrink-0"
                               />
                               <span
-                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold font-editor-mono shrink-0"
-                                style={{
-                                  backgroundColor: 'var(--accent-soft)',
-                                  color: 'var(--accent-primary)',
-                                }}
+                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                                style={
+                                  isWeeklyItem
+                                    ? {
+                                        backgroundColor: 'rgba(124, 58, 237, 0.14)',
+                                        color: '#7c3aed',
+                                      }
+                                    : {
+                                        backgroundColor: 'var(--accent-soft)',
+                                        color: 'var(--accent-primary)',
+                                      }
+                                }
                               >
-                                {item.dateLabel}
+                                {isWeeklyItem ? '周报' : '日报'}
                               </span>
                               <span className="font-medium truncate">{item.fileName}</span>
+                              {item.coveredByWeekly && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                                  style={{
+                                    backgroundColor: 'var(--bg-sidebar)',
+                                    color: 'var(--text-muted)',
+                                  }}
+                                >
+                                  已含在周报
+                                </span>
+                              )}
                             </div>
                             <span
                               className="text-[10px] font-editor-mono shrink-0"
@@ -2154,8 +2474,9 @@ export function DailyReportModal({
                   <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--text-muted)' }}>
                     {reportMode === 'weekly_from_saved' ? (
                       <span>
-                        已汇总 <strong>{selectedSavedReportItems.length}</strong> 篇历史日报 ·{' '}
-                        <strong className="font-editor-mono">{promptText.length}</strong> 字（跨日同事项自动去重合并）
+                        已汇总 <strong>{selectedSavedReportItems.length}</strong> 篇历史归档 · 目标：
+                        <strong>{reportKindLabel}</strong> ·{' '}
+                        <strong className="font-editor-mono">{promptText.length}</strong> 字
                       </span>
                     ) : (
                       <span>
@@ -2516,7 +2837,7 @@ export function DailyReportModal({
                       <span>
                         {savingReport
                           ? '保存中...'
-                          : `保存为${isWeeklyOutput ? '本周周报' : '今日日报'}并打开`}
+                          : `保存为${reportKindLabel}并打开`}
                       </span>
                     </button>
                   </div>

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { ArrowLeftRight, Bell, Code2, Eye, X } from 'lucide-react';
 import { extractFrontmatter } from '@/core/markdown/frontmatter';
 import { isModKey } from '@/core/shortcuts/keymap';
 import { MilkdownEditor, type MilkdownEditorHandle } from '@/editor/wysiwyg/MilkdownEditor';
@@ -11,12 +12,16 @@ import { MobileToolbar, type QuickActionType } from './components/MobileToolbar'
 import { RichPreviewPanel } from './components/RichPreviewPanel';
 import { Sidebar } from './components/Sidebar';
 import { StatusBar } from './components/StatusBar';
+import { TabBar } from './components/TabBar';
 import { TitleBar } from './components/TitleBar';
 import { UpdateModal } from './components/UpdateModal';
 import { AboutModal } from './components/AboutModal';
 import { DailyReportModal } from './components/DailyReportModal';
 import { ImPublishModal } from './components/ImPublishModal';
-import type { IncomingDailyReport } from './core/models';
+import { QuickOpenModal } from './components/QuickOpenModal';
+import { QuickMemoModal } from './components/QuickMemoModal';
+import { InsightsModal } from './components/InsightsModal';
+import type { DailyReminderPayload, IncomingDailyReport } from './core/models';
 import {
   copyAsImPlainText,
   copyAsRichDocument,
@@ -56,6 +61,13 @@ export function App() {
   const store = useEditorStore();
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
   const [dailyModalOpen, setDailyModalOpen] = useState(false);
+  const [quickOpenModalOpen, setQuickOpenModalOpen] = useState(false);
+  const [quickMemoModalOpen, setQuickMemoModalOpen] = useState(false);
+  const [insightsModalOpen, setInsightsModalOpen] = useState(false);
+  const [memoVersion, setMemoVersion] = useState(0);
+  const [backfillDate, setBackfillDate] = useState<string | null>(null);
+  const [reminderBanner, setReminderBanner] = useState<DailyReminderPayload | null>(null);
+  const [splitViewMode, setSplitViewMode] = useState<'wysiwyg' | 'source'>('wysiwyg');
   const [incomingDailyReport, setIncomingDailyReport] = useState<IncomingDailyReport | null>(null);
   const [gptSyncVersion, setGptSyncVersion] = useState(0);
   const [imPublishState, setImPublishState] = useState<{
@@ -66,6 +78,7 @@ export function App() {
   }>({ open: false, markdown: '' });
   const wysiwygRef = useRef<MilkdownEditorHandle | null>(null);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const splitScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void store.bootstrap();
@@ -91,6 +104,10 @@ export function App() {
     let unlistenDrop: (() => void) | undefined;
     let unlistenGptSync: (() => void) | undefined;
     let unlistenDailyReport: (() => void) | undefined;
+    let unlistenTrayMemo: (() => void) | undefined;
+    let unlistenTrayDaily: (() => void) | undefined;
+    let unlistenTrayInsights: (() => void) | undefined;
+    let unlistenDailyReminder: (() => void) | undefined;
 
     listen<string>('showworker://open-file', (event) => {
       if (event.payload) {
@@ -127,6 +144,36 @@ export function App() {
       else unlistenDailyReport = fn;
     });
 
+    listen('showworker://open-quick-memo', () => {
+      setQuickMemoModalOpen(true);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenTrayMemo = fn;
+    });
+
+    listen('showworker://open-daily-modal', () => {
+      setDailyModalOpen(true);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenTrayDaily = fn;
+    });
+
+    listen('showworker://open-insights-modal', () => {
+      setInsightsModalOpen(true);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenTrayInsights = fn;
+    });
+
+    listen<DailyReminderPayload>('showworker://daily-reminder-triggered', (event) => {
+      if (event.payload) {
+        setReminderBanner(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenDailyReminder = fn;
+    });
+
     getCurrentWindow()
       .onDragDropEvent((event) => {
         if (event.payload.type === 'drop') {
@@ -149,24 +196,40 @@ export function App() {
       unlistenDrop?.();
       unlistenGptSync?.();
       unlistenDailyReport?.();
+      unlistenTrayMemo?.();
+      unlistenTrayDaily?.();
+      unlistenTrayInsights?.();
+      unlistenDailyReminder?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 全局快捷键：Mod+/ 切换模式，Mod+S 保存，Mod+\ 切换侧栏，Mod+Shift+F 搜索
+  // 全局快捷键：Mod+/ 切换模式，Mod+S 保存，Mod+\ 切换侧栏，Mod+P 快跳，Mod+Shift+M 速记，Mod+W 关标签，Mod+Shift+F 搜索
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isModKey(e, store.platform)) return;
+      const lower = e.key.toLowerCase();
       if (e.key === '/') {
         e.preventDefault();
         store.toggleViewMode();
-      } else if (e.key.toLowerCase() === 's') {
+      } else if (lower === 's' && !e.shiftKey) {
         e.preventDefault();
         void store.saveDocument(true);
       } else if (e.key === '\\') {
         e.preventDefault();
         store.toggleSidebar();
-      } else if (e.shiftKey && e.key.toLowerCase() === 'f') {
+      } else if (!e.shiftKey && lower === 'p') {
+        e.preventDefault();
+        setQuickOpenModalOpen(true);
+      } else if (e.shiftKey && lower === 'm') {
+        e.preventDefault();
+        setQuickMemoModalOpen(true);
+      } else if (!e.shiftKey && lower === 'w') {
+        if (store.session) {
+          e.preventDefault();
+          void store.closeTab(store.session.uri);
+        }
+      } else if (e.shiftKey && lower === 'f') {
         e.preventDefault();
         store.setSidebarTab('search');
       }
@@ -179,6 +242,11 @@ export function App() {
     if (!store.session) return { body: '' };
     return extractFrontmatter(store.session.currentContent);
   }, [store.session]);
+
+  const { body: splitBody } = useMemo(() => {
+    if (!store.splitSession) return { body: '' };
+    return extractFrontmatter(store.splitSession.currentContent);
+  }, [store.splitSession]);
 
   const isDarkTheme = useMemo(() => {
     if (store.settings.theme === 'night-slate') return true;
@@ -288,9 +356,52 @@ export function App() {
         onToggleFocus={() => store.toggleFocusMode()}
         onToggleTypewriter={() => store.toggleTypewriterMode()}
         onChangeTheme={(theme) => store.setTheme(theme)}
+        onOpenQuickMemo={() => setQuickMemoModalOpen(true)}
+        onOpenInsights={() => setInsightsModalOpen(true)}
         onOpenDailyReport={() => setDailyModalOpen(true)}
         onOpenAbout={() => setAboutModalOpen(true)}
       />
+
+      {reminderBanner && (
+        <div
+          className="px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2 border-b no-print"
+          style={{
+            backgroundColor: 'rgba(245, 158, 11, 0.14)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <span className="flex items-center gap-1.5 font-medium">
+            <Bell className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span>
+              下班日报提醒（{reminderBanner.date}）：今日已采集{' '}
+              <strong>{reminderBanner.projectCount}</strong> 个项目、
+              <strong>{reminderBanner.recordCount}</strong> 条工作记录，是否现在一键生成今日日报？
+            </span>
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setBackfillDate(reminderBanner.date);
+                setReminderBanner(null);
+                setDailyModalOpen(true);
+              }}
+              className="px-2.5 py-1 rounded font-medium cursor-pointer"
+              style={{ backgroundColor: 'var(--accent-primary)', color: 'var(--accent-fg)' }}
+            >
+              立即一键生成
+            </button>
+            <button
+              type="button"
+              onClick={() => setReminderBanner(null)}
+              className="px-2.5 py-1 rounded border cursor-pointer"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              稍后
+            </button>
+          </div>
+        </div>
+      )}
 
       {store.availableUpdate &&
         !store.updateBannerDismissed &&
@@ -410,6 +521,19 @@ export function App() {
 
         {/* 主画布区域 */}
         <main className="flex-1 flex flex-col min-w-0 relative overflow-hidden print-expand">
+          <TabBar
+            tabs={store.openTabs}
+            activeUri={store.session?.uri}
+            splitUri={store.splitSession?.uri}
+            onSelectTab={(uri) => void store.openDocument(uri)}
+            onCloseTab={(uri) => void store.closeTab(uri)}
+            onCloseOthers={(keepUri) => void store.closeOtherTabs(keepUri)}
+            onOpenSplit={(uri) => void store.openInSplitView(uri)}
+            onSwapSplit={() => store.swapSplitPanes()}
+            onCloseSplit={() => store.closeSplitView()}
+            onOpenQuickSearch={() => setQuickOpenModalOpen(true)}
+          />
+
           {!store.session ? (
             <div
               className="flex-1 flex flex-col items-center justify-center p-6 text-center text-sm"
@@ -418,44 +542,168 @@ export function App() {
               <p className="font-medium text-base mb-2" style={{ color: 'var(--text-primary)' }}>
                 欢迎使用 ShowWorker
               </p>
-              <p>请在左侧选择或新建一篇 Markdown 文档，或打开本地工作区文件夹。</p>
-            </div>
-          ) : store.session.viewMode === 'wysiwyg' ? (
-            <div
-              ref={canvasScrollRef}
-              className={`flex-1 overflow-y-auto thin-scroll px-3 sm:px-6 print-expand ${
-                store.focusMode ? 'focus-mode-active' : ''
-              }`}
-            >
-              <FrontmatterCard
-                frontmatterRaw={store.session.frontmatterRaw}
-                onChange={(nextFm) => store.updateFrontmatter(nextFm)}
-              />
-
-              <MilkdownEditor
-                ref={wysiwygRef}
-                docId={store.session.docId}
-                markdown={body}
-                typewriterMode={store.typewriterMode}
-                scrollContainerRef={canvasScrollRef}
-                scrollToLine={store.pendingScrollLine}
-                onScrolled={() => store.requestScrollToLine(null)}
-                onChange={(nextBody) => store.updateBodyContent(nextBody)}
-                onOpenSlashMenu={() => store.setSlashMenuOpen(true)}
-                onSaveImage={(fileName, b64) => store.saveImageAsset(fileName, b64)}
-              />
-
-              <RichPreviewPanel blocks={store.richBlocks} isDark={isDarkTheme} />
+              <p>请在左侧选择或新建一篇 Markdown 文档，或按 Ctrl+P 快速跳转已有文档。</p>
             </div>
           ) : (
-            <div className="flex-1 min-h-0">
-              <SourceEditor
-                docId={store.session.docId}
-                value={store.session.currentContent}
-                scrollToLine={store.pendingScrollLine}
-                onScrolled={() => store.requestScrollToLine(null)}
-                onChange={(nextFull) => store.updateFullContent(nextFull)}
-              />
+            <div
+              className={
+                store.splitSession
+                  ? 'flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x print-expand'
+                  : 'flex-1 min-h-0 flex flex-col print-expand'
+              }
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              {/* 左侧主编辑区 */}
+              <div className="flex-1 min-h-0 flex flex-col overflow-hidden print-expand">
+                {store.session.viewMode === 'wysiwyg' ? (
+                  <div
+                    ref={canvasScrollRef}
+                    className={`flex-1 overflow-y-auto thin-scroll px-3 sm:px-6 print-expand ${
+                      store.focusMode ? 'focus-mode-active' : ''
+                    }`}
+                  >
+                    <FrontmatterCard
+                      frontmatterRaw={store.session.frontmatterRaw}
+                      onChange={(nextFm) => store.updateFrontmatter(nextFm)}
+                    />
+
+                    <MilkdownEditor
+                      ref={wysiwygRef}
+                      docId={store.session.docId}
+                      markdown={body}
+                      typewriterMode={store.typewriterMode}
+                      scrollContainerRef={canvasScrollRef}
+                      scrollToLine={store.pendingScrollLine}
+                      onScrolled={() => store.requestScrollToLine(null)}
+                      onChange={(nextBody) => store.updateBodyContent(nextBody)}
+                      onOpenSlashMenu={() => store.setSlashMenuOpen(true)}
+                      onSaveImage={(fileName, b64) => store.saveImageAsset(fileName, b64)}
+                      onNotify={(msg) => store.notify(msg)}
+                    />
+
+                    <RichPreviewPanel blocks={store.richBlocks} isDark={isDarkTheme} />
+                  </div>
+                ) : (
+                  <div className="flex-1 min-h-0">
+                    <SourceEditor
+                      docId={store.session.docId}
+                      value={store.session.currentContent}
+                      scrollToLine={store.pendingScrollLine}
+                      onScrolled={() => store.requestScrollToLine(null)}
+                      onChange={(nextFull) => store.updateFullContent(nextFull)}
+                      onNotify={(msg) => store.notify(msg)}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* 右侧分屏对照编辑区 */}
+              {store.splitSession && (
+                <div className="flex-1 min-h-0 flex flex-col overflow-hidden no-print">
+                  <div
+                    className="h-7 px-3 border-b flex items-center justify-between gap-2 text-[11px] shrink-0"
+                    style={{
+                      backgroundColor: 'var(--bg-code)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        分屏对照
+                      </span>
+                      <span className="font-medium truncate">
+                        {store.splitSession.fileName}
+                      </span>
+                      {store.splitSession.isDirty && (
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: 'var(--accent-primary)' }}
+                          title="未保存修改"
+                        />
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSplitViewMode((m) => (m === 'wysiwyg' ? 'source' : 'wysiwyg'))
+                        }
+                        className="flex items-center gap-1 px-2 py-0.5 rounded hover:opacity-85 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="切换右侧分屏源码 / 所见即所得视图"
+                      >
+                        {splitViewMode === 'wysiwyg' ? (
+                          <>
+                            <Code2 className="w-3 h-3" />
+                            <span>源码</span>
+                          </>
+                        ) : (
+                          <>
+                            <Eye className="w-3 h-3" />
+                            <span>预览</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => store.swapSplitPanes()}
+                        className="p-1 rounded hover:opacity-85 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="主副分屏互换"
+                      >
+                        <ArrowLeftRight className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => store.closeSplitView()}
+                        className="p-1 rounded hover:opacity-85 cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                        title="关闭分屏对照"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {splitViewMode === 'wysiwyg' ? (
+                    <div
+                      ref={splitScrollRef}
+                      className="flex-1 overflow-y-auto thin-scroll px-3 sm:px-5"
+                    >
+                      <MilkdownEditor
+                        docId={`${store.splitSession.docId}_split`}
+                        markdown={splitBody}
+                        typewriterMode={false}
+                        scrollContainerRef={splitScrollRef}
+                        scrollToLine={null}
+                        onScrolled={() => {}}
+                        onChange={(nextBody) => store.updateSplitBodyContent(nextBody)}
+                        onOpenSlashMenu={() => {}}
+                        onSaveImage={(fileName, b64) => store.saveImageAsset(fileName, b64)}
+                        onNotify={(msg) => store.notify(msg)}
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex-1 min-h-0">
+                      <SourceEditor
+                        docId={`${store.splitSession.docId}_split`}
+                        value={store.splitSession.currentContent}
+                        scrollToLine={null}
+                        onScrolled={() => {}}
+                        onChange={(nextFull) => store.updateSplitFullContent(nextFull)}
+                        onNotify={(msg) => store.notify(msg)}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -577,6 +825,11 @@ export function App() {
         workspaceRoot={store.workspace?.rootUri}
         incomingReport={incomingDailyReport}
         gptSyncVersion={gptSyncVersion}
+        memoVersion={memoVersion}
+        backfillDate={backfillDate}
+        onConsumedBackfillDate={() => setBackfillDate(null)}
+        onOpenQuickMemo={() => setQuickMemoModalOpen(true)}
+        onOpenInsights={() => setInsightsModalOpen(true)}
         onClose={() => setDailyModalOpen(false)}
         onClearIncomingReport={() => setIncomingDailyReport(null)}
         onSavedReport={async (filePath) => {
@@ -587,9 +840,51 @@ export function App() {
           setImPublishState({
             open: true,
             markdown,
-            fileName: `${dateLabel}-${isWeekly ? '周报' : '日报'}.md`,
+            fileName: `${dateLabel}-${isWeekly ? '周期总结' : '日报'}.md`,
             dateLabel,
           });
+        }}
+        onNotify={(msg) => store.notify(msg)}
+      />
+
+      <QuickOpenModal
+        open={quickOpenModalOpen}
+        tree={store.tree}
+        recentItems={store.machineState.recentItems}
+        activeUri={store.session?.uri}
+        onClose={() => setQuickOpenModalOpen(false)}
+        onOpenFile={(uri) => void store.openDocument(uri)}
+        onOpenFileInSplit={(uri) => void store.openInSplitView(uri)}
+      />
+
+      <QuickMemoModal
+        open={quickMemoModalOpen}
+        workspaceRoot={store.workspace?.rootUri}
+        onClose={() => {
+          setQuickMemoModalOpen(false);
+          setMemoVersion((v) => v + 1);
+          void store.refreshTree();
+        }}
+        onOpenDailyReport={() => {
+          setQuickMemoModalOpen(false);
+          setMemoVersion((v) => v + 1);
+          setDailyModalOpen(true);
+        }}
+        onNotify={(msg) => store.notify(msg)}
+      />
+
+      <InsightsModal
+        open={insightsModalOpen}
+        workspaceRoot={store.workspace?.rootUri}
+        onClose={() => setInsightsModalOpen(false)}
+        onOpenReportFile={(filePath) => {
+          setInsightsModalOpen(false);
+          void store.openDocument(filePath);
+        }}
+        onBackfillDate={(date) => {
+          setInsightsModalOpen(false);
+          setBackfillDate(date);
+          setDailyModalOpen(true);
         }}
         onNotify={(msg) => store.notify(msg)}
       />

@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  ActivityInsightsSummary,
   AllQuotasSummary,
+  ArchiveReportItem,
   ConversationSource,
   DailyBridgeInfo,
   DailyConversation,
@@ -13,11 +15,21 @@ import type {
   DirectGeneratorProviderId,
   ImPublishPayload,
   ImPublishResult,
+  QuickMemoEntry,
+  ReportOutputKind,
   SavedDailyReportItem,
+  TrayReminderConfig,
 } from '@/core/models';
 import { isTauriRuntime } from '@/services/platform';
 
-export type DatePreset = 'today' | 'yesterday' | 'thisWeek' | 'last7days';
+export type DatePreset =
+  | 'today'
+  | 'yesterday'
+  | 'thisWeek'
+  | 'last7days'
+  | 'thisMonth'
+  | 'lastMonth'
+  | 'thisQuarter';
 
 export interface ProjectConversationGroup {
   projectName: string;
@@ -54,6 +66,20 @@ export function getPresetDateRange(
     const monday = new Date(base);
     monday.setDate(monday.getDate() - diffToMonday);
     return { startDate: formatLocalDate(monday), endDate: formatLocalDate(base) };
+  }
+  if (preset === 'thisMonth') {
+    const first = new Date(base.getFullYear(), base.getMonth(), 1);
+    return { startDate: formatLocalDate(first), endDate: formatLocalDate(base) };
+  }
+  if (preset === 'lastMonth') {
+    const first = new Date(base.getFullYear(), base.getMonth() - 1, 1);
+    const last = new Date(base.getFullYear(), base.getMonth(), 0);
+    return { startDate: formatLocalDate(first), endDate: formatLocalDate(last) };
+  }
+  if (preset === 'thisQuarter') {
+    const qStartMonth = Math.floor(base.getMonth() / 3) * 3;
+    const first = new Date(base.getFullYear(), qStartMonth, 1);
+    return { startDate: formatLocalDate(first), endDate: formatLocalDate(base) };
   }
   const start = new Date(base);
   start.setDate(start.getDate() - 6);
@@ -163,6 +189,7 @@ export async function scanDailyConversations(
   endDate: string,
   sources: ConversationSource[],
   gitRoots?: string[],
+  workspaceRoot?: string,
 ): Promise<DailyScanResult> {
   if (!isTauriRuntime) {
     return {
@@ -183,6 +210,7 @@ export async function scanDailyConversations(
     endDate,
     sources,
     gitRoots: gitRoots && gitRoots.length > 0 ? gitRoots : null,
+    workspaceRoot: workspaceRoot?.trim() || null,
   });
 }
 
@@ -263,6 +291,8 @@ export async function queueWebPrompt(params: {
   autoSubmit: boolean;
   autoReturn?: boolean;
   openBrowser: boolean;
+  taskKind?: 'daily_report' | 'inline_ai';
+  requestId?: string;
 }): Promise<QueuedWebPromptResult | null> {
   if (!isTauriRuntime) return null;
   return invoke<QueuedWebPromptResult>('daily_queue_gemini_prompt', {
@@ -272,6 +302,8 @@ export async function queueWebPrompt(params: {
     autoSubmit: params.autoSubmit,
     autoReturn: params.autoReturn ?? params.autoSubmit,
     openBrowser: params.openBrowser,
+    taskKind: params.taskKind ?? 'daily_report',
+    requestId: params.requestId ?? null,
   });
 }
 
@@ -285,7 +317,7 @@ export async function saveDailyReport(
   workspaceRoot: string,
   dateLabel: string,
   markdownContent: string,
-  reportKind: 'daily' | 'weekly' = 'daily',
+  reportKind: ReportOutputKind = 'daily',
 ): Promise<string> {
   return invoke<string>('daily_save_report', {
     workspaceRoot,
@@ -306,6 +338,92 @@ export async function loadSavedDailyReports(
     startDate,
     endDate,
   });
+}
+
+export async function loadPeriodArchives(
+  workspaceRoot: string,
+  startDate: string,
+  endDate: string,
+): Promise<ArchiveReportItem[]> {
+  if (!isTauriRuntime || !workspaceRoot) return [];
+  return invoke<ArchiveReportItem[]>('daily_load_period_archives', {
+    workspaceRoot,
+    startDate,
+    endDate,
+  });
+}
+
+export async function listQuickMemos(
+  workspaceRoot: string,
+  date: string,
+): Promise<QuickMemoEntry[]> {
+  if (!isTauriRuntime || !workspaceRoot) return [];
+  return invoke<QuickMemoEntry[]>('daily_list_memos', { workspaceRoot, date });
+}
+
+export async function addQuickMemo(params: {
+  workspaceRoot: string;
+  date: string;
+  projectName: string;
+  content: string;
+}): Promise<QuickMemoEntry[]> {
+  if (!isTauriRuntime) return [];
+  return invoke<QuickMemoEntry[]>('daily_add_memo', params);
+}
+
+export async function deleteQuickMemo(
+  workspaceRoot: string,
+  date: string,
+  entryId: string,
+): Promise<QuickMemoEntry[]> {
+  if (!isTauriRuntime) return [];
+  return invoke<QuickMemoEntry[]>('daily_delete_memo', {
+    workspaceRoot,
+    date,
+    entryId,
+  });
+}
+
+export async function getActivityInsights(params: {
+  workspaceRoot: string;
+  calendarDaysBack?: number;
+  effortStartDate: string;
+  effortEndDate: string;
+  excludedProjects: string[];
+  gitRoots?: string[];
+}): Promise<ActivityInsightsSummary | null> {
+  if (!isTauriRuntime || !params.workspaceRoot) return null;
+  return invoke<ActivityInsightsSummary>('daily_get_activity_insights', {
+    workspaceRoot: params.workspaceRoot,
+    calendarDaysBack: params.calendarDaysBack ?? 84,
+    effortStartDate: params.effortStartDate,
+    effortEndDate: params.effortEndDate,
+    excludedProjects: params.excludedProjects,
+    gitRoots: params.gitRoots && params.gitRoots.length > 0 ? params.gitRoots : null,
+  });
+}
+
+export async function getTrayReminderConfig(): Promise<TrayReminderConfig> {
+  if (!isTauriRuntime) {
+    return {
+      reminderEnabled: false,
+      reminderTime: '17:50',
+      closeToTray: false,
+    };
+  }
+  return invoke<TrayReminderConfig>('tray_get_config');
+}
+
+export async function saveTrayReminderConfig(
+  config: TrayReminderConfig,
+): Promise<TrayReminderConfig> {
+  if (!isTauriRuntime) return config;
+  return invoke<TrayReminderConfig>('tray_save_config', { config });
+}
+
+export async function quitAppNow(): Promise<void> {
+  if (!isTauriRuntime) return;
+  await invoke('app_quit_now');
 }
 
 export async function publishReportToIm(

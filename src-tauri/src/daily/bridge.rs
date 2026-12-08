@@ -26,7 +26,21 @@ pub struct PendingGeminiPrompt {
     pub auto_return: bool,
     #[serde(default)]
     pub reused_existing_tab: bool,
+    #[serde(default)]
+    pub task_kind: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineAiBridgeResult {
+    pub id: String,
+    pub request_id: Option<String>,
+    pub markdown: String,
+    pub source_url: Option<String>,
+    pub received_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +87,8 @@ pub struct DailyBridgeRuntime {
     pub last_extension_seen_ms: i64,
     pub last_gemini_tab_seen_ms: i64,
     pub last_chatgpt_tab_seen_ms: i64,
+    pub active_task_kind: Option<String>,
+    pub active_request_id: Option<String>,
 }
 
 impl DailyBridgeRuntime {
@@ -363,6 +379,10 @@ struct ReportPushPayload {
     source_url: Option<String>,
     #[serde(default)]
     auto_save: bool,
+    #[serde(default)]
+    task_kind: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle: AppHandle) {
@@ -526,6 +546,39 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
                         return;
                     }
                     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    let (effective_kind, effective_req_id) = if let Ok(mut rt) = state.lock() {
+                        let kind = payload
+                            .task_kind
+                            .clone()
+                            .or_else(|| rt.active_task_kind.take())
+                            .unwrap_or_else(|| "daily_report".to_string());
+                        let req_id = payload
+                            .request_id
+                            .clone()
+                            .or_else(|| rt.active_request_id.take());
+                        (kind, req_id)
+                    } else {
+                        (
+                            payload.task_kind.unwrap_or_else(|| "daily_report".to_string()),
+                            payload.request_id,
+                        )
+                    };
+
+                    if effective_kind == "inline_ai" {
+                        let inline_res = InlineAiBridgeResult {
+                            id: format!("inline-{}", Local::now().timestamp_millis()),
+                            request_id: effective_req_id,
+                            markdown: trimmed.to_string(),
+                            source_url: payload.source_url,
+                            received_at: now_str,
+                        };
+                        let _ = app_handle.emit("showworker://inline-ai-received", &inline_res);
+                        let body =
+                            serde_json::json!({ "ok": true, "reportId": inline_res.id }).to_string();
+                        send_http_response(&mut stream, 200, "OK", origin, &body);
+                        return;
+                    }
+
                     let date_label = payload
                         .date_label
                         .as_deref()
