@@ -355,9 +355,13 @@ export function DailyReportModal({
     git: true,
   });
   const [gitRoots, setGitRoots] = useState<string[]>(() => loadSavedGitRoots() ?? []);
+  const [hasCustomGitRoots, setHasCustomGitRoots] = useState<boolean>(
+    () => loadSavedGitRoots() !== null,
+  );
   const [gitRootsLoaded, setGitRootsLoaded] = useState<boolean>(() => loadSavedGitRoots() !== null);
   const [showGitRootsPanel, setShowGitRootsPanel] = useState(false);
   const [newGitRootInput, setNewGitRootInput] = useState('');
+  const scanSeqRef = useRef(0);
 
   const [reportMode, setReportMode] = useState<'daily_from_sources' | 'weekly_from_saved'>(
     'daily_from_sources',
@@ -625,16 +629,29 @@ export function DailyReportModal({
     }
   }, []);
 
+  const customGitRootsParam = useMemo(
+    () => (hasCustomGitRoots ? gitRoots : undefined),
+    [hasCustomGitRoots, gitRoots],
+  );
+
   const runScan = useCallback(async () => {
+    const seq = ++scanSeqRef.current;
     if (activeSourceList.length === 0) {
       setConversations([]);
       setScanStats([]);
       setSelectedIds(new Set());
+      setScanning(false);
       return;
     }
     setScanning(true);
     try {
-      const res = await scanDailyConversations(startDate, endDate, activeSourceList, gitRoots);
+      const res = await scanDailyConversations(
+        startDate,
+        endDate,
+        activeSourceList,
+        customGitRootsParam,
+      );
+      if (seq !== scanSeqRef.current) return;
       setConversations(res.conversations);
       setScanStats(res.stats);
       const {
@@ -650,11 +667,15 @@ export function DailyReportModal({
         .map((c) => c.id);
       setSelectedIds(new Set(defaultSelected));
     } catch (err) {
-      onNotify(`扫描对话失败：${err instanceof Error ? err.message : String(err)}`);
+      if (seq === scanSeqRef.current) {
+        onNotify(`扫描对话失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      setScanning(false);
+      if (seq === scanSeqRef.current) {
+        setScanning(false);
+      }
     }
-  }, [activeSourceList, endDate, gitRoots, onNotify, startDate]);
+  }, [activeSourceList, customGitRootsParam, endDate, onNotify, startDate]);
 
   const runLoadSavedReports = useCallback(async () => {
     if (!workspaceRoot) {
@@ -680,7 +701,7 @@ export function DailyReportModal({
     void getDefaultGitRoots()
       .then((defaults) => {
         if (defaults.length > 0) {
-          setGitRoots(defaults);
+          setGitRoots((prev) => (prev.length > 0 ? prev : defaults));
         }
       })
       .catch(() => {
@@ -692,20 +713,16 @@ export function DailyReportModal({
     if (!open) return;
     void refreshBridgeAndProviders();
     void refreshQuotas();
+  }, [open, refreshBridgeAndProviders, refreshQuotas]);
+
+  useEffect(() => {
+    if (!open) return;
     if (reportMode === 'weekly_from_saved') {
       void runLoadSavedReports();
     } else {
       void runScan();
     }
-  }, [
-    open,
-    reportMode,
-    runScan,
-    runLoadSavedReports,
-    refreshBridgeAndProviders,
-    refreshQuotas,
-    gptSyncVersion,
-  ]);
+  }, [open, reportMode, runScan, runLoadSavedReports, gptSyncVersion]);
 
   useEffect(() => {
     if (!incomingReport || incomingReport.id === lastHandledReportId) return;
@@ -886,6 +903,7 @@ export function DailyReportModal({
       }
     }
     setGitRoots(deduped);
+    setHasCustomGitRoots(true);
     localStorage.setItem(GIT_ROOTS_KEY, JSON.stringify(deduped));
   };
 
@@ -904,6 +922,7 @@ export function DailyReportModal({
     try {
       const defaults = await getDefaultGitRoots();
       setGitRoots(defaults);
+      setHasCustomGitRoots(false);
       localStorage.removeItem(GIT_ROOTS_KEY);
       onNotify(
         defaults.length > 0

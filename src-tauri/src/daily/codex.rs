@@ -176,6 +176,15 @@ pub fn parse_session_file(
         if line.trim().is_empty() {
             continue;
         }
+        // 快速跳过 function_call_output / reasoning / token_count 等大体积事件行，避免构建庞大的 serde_json::Value 树
+        let likely_needed = line.contains("\"session_meta\"")
+            || line.contains("\"user_message\"")
+            || line.contains("\"task_complete\"")
+            || line.contains("\"agent_message\"")
+            || (line.contains("\"response_item\"") && line.contains("\"message\""));
+        if !likely_needed {
+            continue;
+        }
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
             continue;
         };

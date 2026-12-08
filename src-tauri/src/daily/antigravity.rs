@@ -75,6 +75,10 @@ pub fn parse_transcript_file(
         if line.trim().is_empty() {
             continue;
         }
+        // 快速跳过占大头的 TOOL_CALL / TOOL_RESULT 行，避免对数十 KB 的工具输出做无意义的 JSON 反序列化
+        if !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
         let Ok(entry) = serde_json::from_str::<TranscriptLine>(&line) else {
             continue;
         };

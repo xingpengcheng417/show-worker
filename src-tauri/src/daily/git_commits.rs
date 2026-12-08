@@ -4,9 +4,11 @@ use super::{
 };
 use chrono::NaiveDate;
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use walkdir::WalkDir;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -51,20 +53,64 @@ pub fn default_git_scan_roots() -> Vec<PathBuf> {
 }
 
 fn should_skip_dir_name(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
-        ".git"
-            | "node_modules"
+        "node_modules"
             | "target"
             | "dist"
             | "build"
             | "release"
-            | ".venv"
             | "venv"
             | "vendor"
-            | ".idea"
-            | ".vscode"
+            | "bin"
+            | "obj"
+            | "out"
+            | "logs"
+            | "coverage"
     )
+}
+
+fn collect_repos_recursive(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    seen: &mut HashSet<PathBuf>,
+    repos: &mut Vec<PathBuf>,
+) {
+    // 一旦当前目录本身已是 Git 仓库，立即收录并剪枝返回，不再深入遍历其源码子目录
+    if dir.join(".git").exists() {
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if seen.insert(canon.clone()) {
+            repos.push(canon);
+        }
+        return;
+    }
+
+    if depth >= max_depth {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if should_skip_dir_name(&name_str) {
+            continue;
+        }
+        collect_repos_recursive(&entry.path(), depth + 1, max_depth, seen, repos);
+    }
 }
 
 pub fn discover_git_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -75,54 +121,165 @@ pub fn discover_git_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
         if !root.is_dir() {
             continue;
         }
-        if root.join(".git").exists() {
-            let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if seen.insert(canon.clone()) {
-                repos.push(canon);
-            }
-            continue;
-        }
-
-        let walker = WalkDir::new(root)
-            .max_depth(3)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
-                }
-                if entry.file_type().is_dir() {
-                    let name = entry.file_name().to_string_lossy();
-                    return !should_skip_dir_name(&name);
-                }
-                false
-            });
-
-        for entry in walker.flatten() {
-            let path = entry.path();
-            if path.is_dir() && path.join(".git").exists() {
-                let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                if seen.insert(canon.clone()) {
-                    repos.push(canon);
-                }
-            }
-        }
+        collect_repos_recursive(root, 0, 3, &mut seen, &mut repos);
     }
 
     repos
 }
 
-fn read_git_config_value(repo: &Path, key: &str) -> Option<String> {
-    let out = new_git_cmd(repo).args(["config", "--get", key]).output().ok()?;
-    if !out.status.success() {
-        return None;
+fn strip_git_config_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in raw.trim().chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        out.push(ch);
     }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val)
+
+    out.trim().to_string()
+}
+
+pub fn parse_git_config_user_section(content: &str) -> (Option<String>, Option<String>) {
+    let mut in_user_section = false;
+    let mut email: Option<String> = None;
+    let mut name: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if let Some(end_bracket) = trimmed.find(']') {
+                let section_header = trimmed[1..end_bracket].trim();
+                in_user_section = section_header.eq_ignore_ascii_case("user");
+            }
+            continue;
+        }
+        if !in_user_section {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = strip_git_config_value(v);
+            if val.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("email") {
+                email = Some(val);
+            } else if key.eq_ignore_ascii_case("name") {
+                name = Some(val);
+            }
+        }
     }
+
+    (email, name)
+}
+
+fn read_global_git_identity() -> (Option<String>, Option<String>) {
+    let mut email: Option<String> = None;
+    let mut name: Option<String> = None;
+
+    if let Some(home) = user_home_dir() {
+        for candidate in [
+            home.join(".config").join("git").join("config"),
+            home.join(".gitconfig"),
+        ] {
+            if let Ok(content) = fs::read_to_string(&candidate) {
+                let (e, n) = parse_git_config_user_section(&content);
+                if e.is_some() {
+                    email = e;
+                }
+                if n.is_some() {
+                    name = n;
+                }
+            }
+        }
+    }
+
+    if email.is_none() && name.is_none() {
+        let mut cmd_e = Command::new("git");
+        #[cfg(target_os = "windows")]
+        cmd_e.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd_e.args(["config", "--global", "--get", "user.email"]).output() {
+            if out.status.success() {
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !v.is_empty() {
+                    email = Some(v);
+                }
+            }
+        }
+        let mut cmd_n = Command::new("git");
+        #[cfg(target_os = "windows")]
+        cmd_n.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd_n.args(["config", "--global", "--get", "user.name"]).output() {
+            if out.status.success() {
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !v.is_empty() {
+                    name = Some(v);
+                }
+            }
+        }
+    }
+
+    (email, name)
+}
+
+fn resolve_repo_git_dir(repo: &Path) -> Option<PathBuf> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("gitdir:") {
+                let p = PathBuf::from(rest.trim());
+                return Some(if p.is_absolute() { p } else { repo.join(p) });
+            }
+        }
+    }
+    None
+}
+
+fn resolve_repo_identity(
+    repo: &Path,
+    global_email: Option<&str>,
+    global_name: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut email = global_email.map(ToOwned::to_owned);
+    let mut name = global_name.map(ToOwned::to_owned);
+
+    if let Some(git_dir) = resolve_repo_git_dir(repo) {
+        let cfg_path = git_dir.join("config");
+        if let Ok(content) = fs::read_to_string(cfg_path) {
+            let (local_email, local_name) = parse_git_config_user_section(&content);
+            if local_email.is_some() {
+                email = local_email;
+            }
+            if local_name.is_some() {
+                name = local_name;
+            }
+        }
+    }
+
+    (email, name)
 }
 
 #[derive(Debug)]
@@ -132,9 +289,14 @@ struct RawCommit {
     subject: String,
 }
 
-fn collect_repo_commits(repo: &Path, start: NaiveDate, end: NaiveDate) -> Option<DailyConversation> {
-    let my_email = read_git_config_value(repo, "user.email");
-    let my_name = read_git_config_value(repo, "user.name");
+fn collect_repo_commits(
+    repo: &Path,
+    start: NaiveDate,
+    end: NaiveDate,
+    global_email: Option<&str>,
+    global_name: Option<&str>,
+) -> Option<DailyConversation> {
+    let (my_email, my_name) = resolve_repo_identity(repo, global_email, global_name);
 
     let since_arg = format!("{} 00:00:00", start.format("%Y-%m-%d"));
     let until_arg = format!("{} 23:59:59", end.format("%Y-%m-%d"));
@@ -313,12 +475,44 @@ pub fn scan_with_roots(
         );
     }
 
-    let mut out = Vec::new();
-    for repo in &repos {
-        if let Some(conv) = collect_repo_commits(repo, start, end) {
-            out.push(conv);
+    let (global_email, global_name) = read_global_git_identity();
+    let global_email_ref = global_email.as_deref();
+    let global_name_ref = global_name.as_deref();
+
+    let worker_count = repos.len().min(6).max(1);
+    let next_idx = AtomicUsize::new(0);
+    let collected: Mutex<Vec<DailyConversation>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                let mut local_batch = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= repos.len() {
+                        break;
+                    }
+                    if let Some(conv) = collect_repo_commits(
+                        &repos[idx],
+                        start,
+                        end,
+                        global_email_ref,
+                        global_name_ref,
+                    ) {
+                        local_batch.push(conv);
+                    }
+                }
+                if !local_batch.is_empty() {
+                    if let Ok(mut guard) = collected.lock() {
+                        guard.extend(local_batch);
+                    }
+                }
+            });
         }
-    }
+    });
+
+    let mut out = collected.into_inner().unwrap_or_default();
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
     let note = if out.is_empty() {
         Some(format!("已扫描 {} 个本地仓库，所选日期暂无本人提交", repos.len()))
@@ -392,5 +586,39 @@ mod tests {
         assert_eq!(items[0].turn_count, 1);
         assert!(items[0].turns[0].text.contains("补充月度规则联动重算"));
         assert!(!items[0].turns[0].text.contains("同事提交"));
+    }
+
+    #[test]
+    fn parse_git_config_extracts_user_name_and_email_without_spawning_git() {
+        let sample = r#"
+[core]
+    repositoryformatversion = 0
+[user]
+    name = "Zhang San" ; inline comment
+    email = zhangsan@company.com # trailing comment
+[user "signing"]
+    name = IgnoredSubSection
+"#;
+        let (email, name) = parse_git_config_user_section(sample);
+        assert_eq!(email.as_deref(), Some("zhangsan@company.com"));
+        assert_eq!(name.as_deref(), Some("Zhang San"));
+    }
+
+    #[test]
+    fn discover_git_repos_prunes_nested_directories_inside_repo() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sw_git_prune_test_{stamp}"));
+        let parent_repo = root.join("parent-repo");
+        let nested_fake = parent_repo.join("sub").join("nested-repo");
+        fs::create_dir_all(parent_repo.join(".git")).unwrap();
+        fs::create_dir_all(nested_fake.join(".git")).unwrap();
+
+        let found = discover_git_repos(&[root.clone()]);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found.len(), 1);
     }
 }

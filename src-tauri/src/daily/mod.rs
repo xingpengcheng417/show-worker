@@ -310,54 +310,46 @@ pub fn scan_all_sources(
     let mut all = Vec::new();
     let mut stats = Vec::new();
 
-    if include(ConversationSource::Antigravity) {
-        let (items, note) = antigravity::scan_default(start, end);
-        stats.push(SourceScanStat {
-            source: ConversationSource::Antigravity,
-            count: items.len(),
-            note,
-        });
-        all.extend(items);
-    }
+    let want_ag = include(ConversationSource::Antigravity);
+    let want_codex = include(ConversationSource::Codex);
+    let want_claude = include(ConversationSource::Claude);
+    let want_git = sources.contains(&ConversationSource::Git);
+    let want_gpt = sources.contains(&ConversationSource::Chatgpt);
 
-    if include(ConversationSource::Codex) {
-        let (items, note) = codex::scan_default(start, end);
-        stats.push(SourceScanStat {
-            source: ConversationSource::Codex,
-            count: items.len(),
-            note,
-        });
-        all.extend(items);
-    }
+    // 多数据源并发扫描，总耗时取决于最慢的单个源而非所有源串行累加
+    let (ag_res, codex_res, claude_res, git_res, gpt_res) = std::thread::scope(|s| {
+        let h_ag = want_ag.then(|| s.spawn(move || antigravity::scan_default(start, end)));
+        let h_codex = want_codex.then(|| s.spawn(move || codex::scan_default(start, end)));
+        let h_claude = want_claude.then(|| s.spawn(move || claude::scan_default(start, end)));
+        let h_git =
+            want_git.then(|| s.spawn(move || git_commits::scan_with_roots(start, end, git_roots)));
+        let h_gpt =
+            want_gpt.then(|| s.spawn(move || gpt::scan_stored(gpt_store_path, start, end)));
 
-    if include(ConversationSource::Claude) {
-        let (items, note) = claude::scan_default(start, end);
-        stats.push(SourceScanStat {
-            source: ConversationSource::Claude,
-            count: items.len(),
-            note,
-        });
-        all.extend(items);
-    }
+        (
+            h_ag.and_then(|h| h.join().ok()),
+            h_codex.and_then(|h| h.join().ok()),
+            h_claude.and_then(|h| h.join().ok()),
+            h_git.and_then(|h| h.join().ok()),
+            h_gpt.and_then(|h| h.join().ok()),
+        )
+    });
 
-    if sources.contains(&ConversationSource::Git) {
-        let (items, note) = git_commits::scan_with_roots(start, end, git_roots);
-        stats.push(SourceScanStat {
-            source: ConversationSource::Git,
-            count: items.len(),
-            note,
-        });
-        all.extend(items);
-    }
-
-    if sources.contains(&ConversationSource::Chatgpt) {
-        let (items, note) = gpt::scan_stored(gpt_store_path, start, end);
-        stats.push(SourceScanStat {
-            source: ConversationSource::Chatgpt,
-            count: items.len(),
-            note,
-        });
-        all.extend(items);
+    for (src, res) in [
+        (ConversationSource::Antigravity, ag_res),
+        (ConversationSource::Codex, codex_res),
+        (ConversationSource::Claude, claude_res),
+        (ConversationSource::Git, git_res),
+        (ConversationSource::Chatgpt, gpt_res),
+    ] {
+        if let Some((items, note)) = res {
+            stats.push(SourceScanStat {
+                source: src,
+                count: items.len(),
+                note,
+            });
+            all.extend(items);
+        }
     }
 
     all.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
