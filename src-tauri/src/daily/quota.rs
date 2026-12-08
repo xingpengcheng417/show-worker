@@ -482,9 +482,227 @@ fn collect_antigravity_quota() -> ProviderQuotaInfo {
     }
 }
 
+fn capitalize_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), c.as_str()),
+        None => s.to_string(),
+    }
+}
+
+fn rate_limits_has_windows(rl: &Value) -> bool {
+    rl.pointer("/primary/used_percent")
+        .and_then(Value::as_f64)
+        .is_some()
+        || rl
+            .pointer("/secondary/used_percent")
+            .and_then(Value::as_f64)
+            .is_some()
+}
+
+struct CodexScannedQuota {
+    plan_label: Option<String>,
+    windows: Vec<QuotaWindow>,
+    today_tokens: u64,
+    week_tokens: u64,
+    today_calls: usize,
+    updated_at: Option<String>,
+}
+
+fn scan_codex_sessions_dir(
+    sessions_root: &Path,
+    today: chrono::NaiveDate,
+) -> CodexScannedQuota {
+    let week_start = today - Duration::days(6);
+
+    // 收集所有近期 jsonl（按修改时间降序），找最新的有效 rate_limits 并汇总近 7 天用量
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(sessions_root).max_depth(5).into_iter().flatten() {
+        let p = entry.path();
+        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(p) {
+            if let Ok(modified) = meta.modified() {
+                files.push((modified, p.to_path_buf()));
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut latest_rl_ms: Option<i64> = None;
+    let mut latest_rl_display_ts: Option<String> = None;
+    let mut fallback_plan: Option<(i64, String)> = None;
+    let mut plan_label: Option<String> = None;
+    let mut windows: Vec<QuotaWindow> = Vec::new();
+    let mut today_tokens: u64 = 0;
+    let mut week_tokens: u64 = 0;
+    let mut today_calls: usize = 0;
+
+    for (idx, (modified, path)) in files.iter().enumerate() {
+        let mod_date = DateTime::<Local>::from(*modified).date_naive();
+        if idx > 25 && mod_date < week_start - Duration::days(1) {
+            break;
+        }
+
+        let Ok(file) = fs::File::open(path) else {
+            continue;
+        };
+
+        let mut file_last_valid_rl: Option<(i64, String, Value)> = None;
+        let mut prev_cumulative_tokens: Option<u64> = None;
+
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if !line.contains("\"token_count\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(payload) = v.get("payload") else {
+                continue;
+            };
+            if payload.get("type").and_then(Value::as_str) != Some("token_count") {
+                continue;
+            }
+
+            let line_dt = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Local));
+
+            // 按单会话累计 total_token_usage 去重，避免 codex + premium 双 token_count 事件把单轮用量算两遍
+            let cum_total = payload
+                .pointer("/info/total_token_usage/total_tokens")
+                .and_then(Value::as_u64);
+            let is_duplicate_turn_snapshot =
+                cum_total.is_some() && cum_total == prev_cumulative_tokens;
+            if cum_total.is_some() {
+                prev_cumulative_tokens = cum_total;
+            }
+
+            if !is_duplicate_turn_snapshot {
+                if let Some(dt) = line_dt {
+                    let d = dt.date_naive();
+                    if d >= week_start {
+                        let last_total = payload
+                            .pointer("/info/last_token_usage/total_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        week_tokens = week_tokens.saturating_add(last_total);
+                        if d == today {
+                            today_tokens = today_tokens.saturating_add(last_total);
+                            if last_total > 0 {
+                                today_calls += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(rl) = payload.get("rate_limits") {
+                if !rl.is_null() {
+                    let ts_ms = line_dt.map(|dt| dt.timestamp_millis()).unwrap_or(0);
+                    let display_ts = line_dt
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                        .unwrap_or_default();
+
+                    if let Some(pt) = rl.get("plan_type").and_then(Value::as_str) {
+                        if !pt.trim().is_empty()
+                            && fallback_plan.as_ref().map(|(prev, _)| ts_ms >= *prev).unwrap_or(true)
+                        {
+                            fallback_plan = Some((ts_ms, capitalize_first(pt.trim())));
+                        }
+                    }
+
+                    // 仅采纳包含真实 primary/secondary 百分比窗口的快照（跳过 primary/secondary 为 null 的 premium 附加事件）
+                    if rate_limits_has_windows(rl) {
+                        let is_codex_primary = rl
+                            .get("limit_id")
+                            .and_then(Value::as_str)
+                            .map(|id| id.eq_ignore_ascii_case("codex"))
+                            .unwrap_or(true);
+                        let should_take = match &file_last_valid_rl {
+                            None => true,
+                            Some((prev_ms, _, prev_rl)) => {
+                                let prev_is_codex = prev_rl
+                                    .get("limit_id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| id.eq_ignore_ascii_case("codex"))
+                                    .unwrap_or(true);
+                                if is_codex_primary || !prev_is_codex {
+                                    ts_ms >= *prev_ms
+                                } else {
+                                    // 若已拿到同轮 codex 主配额，只有显著更新的时间戳才允许非 codex 覆盖
+                                    ts_ms > *prev_ms + 5_000
+                                }
+                            }
+                        };
+                        if should_take {
+                            file_last_valid_rl = Some((ts_ms, display_ts, rl.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((ts_ms, display_ts, rl)) = file_last_valid_rl {
+            if latest_rl_ms.map(|prev| ts_ms > prev).unwrap_or(true) {
+                latest_rl_ms = Some(ts_ms);
+                latest_rl_display_ts = Some(display_ts);
+                plan_label = rl
+                    .get("plan_type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| capitalize_first(s.trim()));
+                windows.clear();
+                for (key, default_label) in [("primary", "5小时窗口"), ("secondary", "7天窗口")] {
+                    if let Some(w) = rl.get(key) {
+                        if let Some(used) = w.get("used_percent").and_then(Value::as_f64) {
+                            let win_mins =
+                                w.get("window_minutes").and_then(Value::as_i64).unwrap_or(0);
+                            let label = if win_mins >= 1440 {
+                                format!("{}天窗口", win_mins / 1440)
+                            } else if win_mins >= 60 {
+                                format!("{}小时窗口", win_mins / 60)
+                            } else {
+                                default_label.to_string()
+                            };
+                            let resets_at = w
+                                .get("resets_at")
+                                .and_then(Value::as_i64)
+                                .and_then(format_reset_time);
+                            let clamped = used.clamp(0.0, 100.0);
+                            windows.push(QuotaWindow {
+                                label,
+                                used_percent: clamped,
+                                remaining_percent: (100.0 - clamped).max(0.0),
+                                resets_at,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if plan_label.is_none() {
+        plan_label = fallback_plan.map(|(_, p)| p);
+    }
+
+    CodexScannedQuota {
+        plan_label,
+        windows,
+        today_tokens,
+        week_tokens,
+        today_calls,
+        updated_at: latest_rl_display_ts,
+    }
+}
+
 fn collect_codex_quota() -> ProviderQuotaInfo {
     let today = Local::now().date_naive();
-    let week_start = today - Duration::days(6);
     let cli_ready = generator::detect_codex_cli_path().is_some();
 
     let Some(codex_dir) = codex::default_codex_dir() else {
@@ -522,142 +740,20 @@ fn collect_codex_quota() -> ProviderQuotaInfo {
         };
     }
 
-    // 收集所有近期 jsonl（按修改时间降序），找最新的 rate_limits 并汇总近 7 天用量
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in WalkDir::new(&sessions_root).max_depth(5).into_iter().flatten() {
-        let p = entry.path();
-        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if let Ok(meta) = fs::metadata(p) {
-            if let Ok(modified) = meta.modified() {
-                files.push((modified, p.to_path_buf()));
-            }
-        }
-    }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-
-    let mut latest_rl_ts: Option<String> = None;
-    let mut plan_label: Option<String> = None;
-    let mut windows: Vec<QuotaWindow> = Vec::new();
-    let mut today_tokens: u64 = 0;
-    let mut week_tokens: u64 = 0;
-    let mut today_calls: usize = 0;
-
-    for (idx, (modified, path)) in files.iter().enumerate() {
-        let mod_date = DateTime::<Local>::from(*modified).date_naive();
-        if idx > 25 && mod_date < week_start - Duration::days(1) {
-            break;
-        }
-
-        let Ok(file) = fs::File::open(path) else {
-            continue;
-        };
-
-        let mut file_last_rl: Option<(String, Value)> = None;
-
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if !line.contains("\"token_count\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let Some(payload) = v.get("payload") else {
-                continue;
-            };
-            if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-                continue;
-            }
-
-            let line_dt = v
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Local));
-
-            if let Some(dt) = line_dt {
-                let d = dt.date_naive();
-                if d >= week_start {
-                    let last_total = payload
-                        .pointer("/info/last_token_usage/total_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    week_tokens = week_tokens.saturating_add(last_total);
-                    if d == today {
-                        today_tokens = today_tokens.saturating_add(last_total);
-                        if last_total > 0 {
-                            today_calls += 1;
-                        }
-                    }
-                }
-            }
-
-            if let Some(rl) = payload.get("rate_limits") {
-                if !rl.is_null() {
-                    let ts_key = line_dt
-                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_default();
-                    file_last_rl = Some((ts_key, rl.clone()));
-                }
-            }
-        }
-
-        if let Some((ts_key, rl)) = file_last_rl {
-            if latest_rl_ts.as_ref().map(|prev| ts_key > *prev).unwrap_or(true) {
-                latest_rl_ts = Some(ts_key);
-                plan_label = rl
-                    .get("plan_type")
-                    .and_then(Value::as_str)
-                    .map(|s| {
-                        let mut c = s.chars();
-                        match c.next() {
-                            Some(first) => format!("{}{}", first.to_uppercase(), c.as_str()),
-                            None => s.to_string(),
-                        }
-                    });
-                windows.clear();
-                for (key, default_label) in [("primary", "5小时窗口"), ("secondary", "7天窗口")] {
-                    if let Some(w) = rl.get(key) {
-                        if let Some(used) = w.get("used_percent").and_then(Value::as_f64) {
-                            let win_mins = w.get("window_minutes").and_then(Value::as_i64).unwrap_or(0);
-                            let label = if win_mins >= 1440 {
-                                format!("{}天窗口", win_mins / 1440)
-                            } else if win_mins >= 60 {
-                                format!("{}小时窗口", win_mins / 60)
-                            } else {
-                                default_label.to_string()
-                            };
-                            let resets_at = w
-                                .get("resets_at")
-                                .and_then(Value::as_i64)
-                                .and_then(format_reset_time);
-                            let clamped = used.clamp(0.0, 100.0);
-                            windows.push(QuotaWindow {
-                                label,
-                                used_percent: clamped,
-                                remaining_percent: (100.0 - clamped).max(0.0),
-                                resets_at,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let scanned = scan_codex_sessions_dir(&sessions_root, today);
 
     ProviderQuotaInfo {
         source: ConversationSource::Codex,
         display_name: "Codex".to_string(),
         available: true,
         cli_ready,
-        plan_label,
-        windows,
-        today_tokens,
-        week_tokens,
-        today_calls,
+        plan_label: scanned.plan_label,
+        windows: scanned.windows,
+        today_tokens: scanned.today_tokens,
+        week_tokens: scanned.week_tokens,
+        today_calls: scanned.today_calls,
         top_models: Vec::new(),
-        updated_at: latest_rl_ts,
+        updated_at: scanned.updated_at,
         note: if cli_ready {
             Some("官方窗口额度来自最新 Codex 会话快照；支持本地直连一键生成".to_string())
         } else {
@@ -798,13 +894,20 @@ fn collect_claude_quota() -> ProviderQuotaInfo {
 }
 
 pub fn collect_all_quotas() -> AllQuotasSummary {
+    let (ag, codex_q, claude_q) = std::thread::scope(|s| {
+        let h_ag = s.spawn(collect_antigravity_quota);
+        let h_codex = s.spawn(collect_codex_quota);
+        let h_claude = s.spawn(collect_claude_quota);
+        (
+            h_ag.join().unwrap_or_else(|_| collect_antigravity_quota()),
+            h_codex.join().unwrap_or_else(|_| collect_codex_quota()),
+            h_claude.join().unwrap_or_else(|_| collect_claude_quota()),
+        )
+    });
+
     AllQuotasSummary {
         collected_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        providers: vec![
-            collect_antigravity_quota(),
-            collect_codex_quota(),
-            collect_claude_quota(),
-        ],
+        providers: vec![ag, codex_q, claude_q],
     }
 }
 
@@ -870,5 +973,45 @@ mod tests {
         assert_eq!(parsed.windows[2].label, "Gemini 周");
         assert!((parsed.windows[2].remaining_percent - 95.0).abs() < 0.01);
         assert_eq!(parsed.windows[3].label, "Claude 周");
+    }
+
+    #[test]
+    fn parse_codex_quota_ignores_null_premium_snapshot_and_dedupes_paired_token_counts() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sw_codex_quota_{stamp}"));
+        let day_dir = root.join("2026").join("12").join("08");
+        fs::create_dir_all(&day_dir).unwrap();
+
+        let now_local = Local::now();
+        let today = now_local.date_naive();
+        let ts1 = (now_local - Duration::seconds(2)).to_rfc3339();
+        let ts2 = (now_local - Duration::seconds(1)).to_rfc3339();
+
+        let sample_jsonl = format!(
+            concat!(
+                r#"{{"timestamp":"{ts1}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":132169}},"last_token_usage":{{"total_tokens":132169}}}},"rate_limits":{{"limit_id":"codex","primary":{{"used_percent":95.0,"window_minutes":300,"resets_at":1999999999}},"secondary":{{"used_percent":60.0,"window_minutes":10080,"resets_at":1999999999}},"plan_type":"plus"}}}}}}"#,
+                "\n",
+                r#"{{"timestamp":"{ts2}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":132169}},"last_token_usage":{{"total_tokens":132169}}}},"rate_limits":{{"limit_id":"premium","primary":null,"secondary":null,"plan_type":"plus"}}}}}}"#,
+                "\n"
+            ),
+            ts1 = ts1,
+            ts2 = ts2
+        );
+        fs::write(day_dir.join("rollout-test.jsonl"), sample_jsonl).unwrap();
+
+        let scanned = scan_codex_sessions_dir(&root, today);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(scanned.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(scanned.windows.len(), 2);
+        assert_eq!(scanned.windows[0].label, "5小时窗口");
+        assert!((scanned.windows[0].remaining_percent - 5.0).abs() < 0.01);
+        assert_eq!(scanned.windows[1].label, "7天窗口");
+        assert!((scanned.windows[1].remaining_percent - 40.0).abs() < 0.01);
+        assert_eq!(scanned.today_tokens, 132169);
+        assert_eq!(scanned.today_calls, 1);
     }
 }
