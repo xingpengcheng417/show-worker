@@ -93,6 +93,7 @@ export interface RichBlockItem {
   kind: 'math' | 'mermaid';
   source: string;
   line: number;
+  language?: string;
 }
 
 export type AssetStorageStrategy =

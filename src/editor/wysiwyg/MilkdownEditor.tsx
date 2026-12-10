@@ -28,7 +28,9 @@ import { TextSelection } from '@milkdown/prose/state';
 import { callCommand, getHTML, insert, replaceAll } from '@milkdown/utils';
 import { Sparkles } from 'lucide-react';
 import { InlineAiPopover } from '@/components/InlineAiPopover';
+import { setMermaidTheme } from '@/core/markdown/mermaidRenderer';
 import { tryConvertTsvToMarkdownTable } from '@/core/markdown/smartPaste';
+import { createDiagramCodeBlockView } from './diagramNodeView';
 
 export interface MilkdownEditorHandle {
   insertMarkdownBlock: (markdownSnippet: string) => void;
@@ -40,6 +42,7 @@ export interface MilkdownEditorHandle {
 interface MilkdownEditorProps {
   docId: string;
   markdown: string;
+  isDark?: boolean;
   typewriterMode: boolean;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   scrollToLine: number | null;
@@ -55,6 +58,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
     {
       docId,
       markdown,
+      isDark = false,
       typewriterMode,
       scrollContainerRef,
       scrollToLine,
@@ -130,6 +134,18 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
             }
             if (node instanceof HTMLElement) {
               node.classList.add('is-active-block');
+              const activeDiagram =
+                node.classList.contains('sw-diagram-block') && view.hasFocus()
+                  ? node
+                  : null;
+              proseEl.querySelectorAll('.sw-diagram-block.is-cursor-inside').forEach((el) => {
+                if (el !== activeDiagram) {
+                  el.classList.remove('is-cursor-inside');
+                }
+              });
+              if (activeDiagram) {
+                activeDiagram.classList.add('is-cursor-inside');
+              }
               if (typewriterRef.current && scrollContainerRef.current) {
                 const scroller = scrollContainerRef.current;
                 const rect = node.getBoundingClientRect();
@@ -140,6 +156,10 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
                   scroller.scrollBy({ top: delta, behavior: 'smooth' });
                 }
               }
+            } else {
+              proseEl.querySelectorAll('.sw-diagram-block.is-cursor-inside').forEach((el) => {
+                el.classList.remove('is-cursor-inside');
+              });
             }
           }
 
@@ -197,6 +217,24 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
         });
       },
       getRenderedHtml() {
+        const proseEl = mountRef.current?.querySelector('.ProseMirror');
+        if (proseEl) {
+          const clone = proseEl.cloneNode(true) as HTMLElement;
+          clone
+            .querySelectorAll(
+              '.sw-diagram-toolbar, .sw-diagram-source, .sw-diagram-error, .ProseMirror-trailingBreak',
+            )
+            .forEach((el) => el.remove());
+          clone.querySelectorAll('[contenteditable]').forEach((el) => {
+            el.removeAttribute('contenteditable');
+          });
+          clone
+            .querySelectorAll('.is-active-block, .is-cursor-inside, .is-pinned')
+            .forEach((el) => {
+              el.classList.remove('is-active-block', 'is-cursor-inside', 'is-pinned');
+            });
+          return clone.innerHTML;
+        }
         const editor = editorRef.current;
         if (!editor) return mountRef.current?.innerHTML ?? '';
         try {
@@ -206,6 +244,10 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
         }
       },
     }));
+
+    useEffect(() => {
+      setMermaidTheme(isDark);
+    }, [isDark]);
 
     useEffect(() => {
       const container = mountRef.current;
@@ -237,6 +279,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
           });
         })
         .use(commonmark)
+        .use(createDiagramCodeBlockView(onNotifyRef))
         .use(gfm)
         .use(history)
         .use(listener)

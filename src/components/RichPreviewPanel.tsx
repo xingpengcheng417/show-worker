@@ -1,15 +1,13 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useState } from 'react';
 import katex from 'katex';
-import mermaid from 'mermaid';
 import { ChevronDown, ChevronRight, Sparkles } from 'lucide-react';
+import { renderDiagramToSvg } from '@/core/markdown/mermaidRenderer';
 import type { RichBlockItem } from '@/core/models';
 
 interface RichPreviewPanelProps {
   blocks: RichBlockItem[];
   isDark: boolean;
 }
-
-let mermaidInitializedTheme: string | null = null;
 
 function MathPreviewCard({ source }: { source: string }) {
   let html = '';
@@ -44,28 +42,29 @@ function MathPreviewCard({ source }: { source: string }) {
   );
 }
 
-function MermaidPreviewCard({ source, isDark }: { source: string; isDark: boolean }) {
-  const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+function MermaidPreviewCard({
+  source,
+  language,
+  isDark,
+}: {
+  source: string;
+  language?: string;
+  isDark: boolean;
+}) {
   const [svg, setSvg] = useState<string>('');
+  const [badgeLabel, setBadgeLabel] = useState<string>('Mermaid 图表实时渲染');
+  const [autoRepaired, setAutoRepaired] = useState(false);
   const [error, setError] = useState<string>('');
 
   useEffect(() => {
     let active = true;
-    const theme = isDark ? 'dark' : 'default';
-    if (mermaidInitializedTheme !== theme) {
-      mermaid.initialize({
-        startOnLoad: false,
-        theme,
-        securityLevel: 'strict',
-      });
-      mermaidInitializedTheme = theme;
-    }
 
-    mermaid
-      .render(`mf_${reactId}_${Date.now()}`, source)
+    renderDiagramToSvg(source, language, isDark)
       .then((res) => {
         if (active) {
           setSvg(res.svg);
+          setBadgeLabel(res.badgeLabel);
+          setAutoRepaired(res.autoRepaired);
           setError('');
         }
       })
@@ -78,21 +77,29 @@ function MermaidPreviewCard({ source, isDark }: { source: string; isDark: boolea
     return () => {
       active = false;
     };
-  }, [source, isDark, reactId]);
+  }, [source, language, isDark]);
 
   return (
     <div
       className="rounded-xl border p-3 overflow-x-auto"
       style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
     >
-      <div className="text-xs mb-2 font-medium" style={{ color: 'var(--text-muted)' }}>
-        Mermaid 图表实时渲染
+      <div className="flex items-center justify-between gap-2 text-xs mb-2 font-medium" style={{ color: 'var(--text-muted)' }}>
+        <span>{badgeLabel}</span>
+        {autoRepaired && (
+          <span
+            className="px-1.5 py-0.5 rounded text-[10px]"
+            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-primary)' }}
+          >
+            已自动兼容
+          </span>
+        )}
       </div>
       {error ? (
         <pre className="text-xs text-amber-600 whitespace-pre-wrap">{error}</pre>
       ) : (
         <div
-          className="flex justify-center py-1"
+          className="sw-mermaid-svg py-1"
           dangerouslySetInnerHTML={{ __html: svg }}
         />
       )}
@@ -131,7 +138,12 @@ export function RichPreviewPanel({ blocks, isDark }: RichPreviewPanelProps) {
             block.kind === 'math' ? (
               <MathPreviewCard key={block.id} source={block.source} />
             ) : (
-              <MermaidPreviewCard key={block.id} source={block.source} isDark={isDark} />
+              <MermaidPreviewCard
+                key={block.id}
+                source={block.source}
+                language={block.language}
+                isDark={isDark}
+              />
             ),
           )}
         </div>

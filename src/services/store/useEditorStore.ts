@@ -958,7 +958,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const outPath = await storageAdapter.exportHtml(
         session.fileName,
         renderedHtml,
-        'pre { background: #f3f4f6; padding: 14px; border-radius: 8px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #e5e7eb; padding: 8px 12px; } blockquote { border-left: 3px solid #2563eb; margin: 1em 0; padding: 0.4em 1em; color: #646a73; }',
+        'pre { background: #f3f4f6; padding: 14px; border-radius: 8px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #e5e7eb; padding: 8px 12px; } blockquote { border-left: 3px solid #2563eb; margin: 1em 0; padding: 0.4em 1em; color: #646a73; } .sw-mermaid-svg { text-align: center; margin: 16px 0; overflow-x: auto; } .sw-mermaid-svg svg { max-width: 100%; height: auto; }',
       );
       get().notify(`已导出 HTML：${outPath}`);
     } catch (err) {

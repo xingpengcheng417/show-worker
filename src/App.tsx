@@ -571,6 +571,7 @@ export function App() {
                       ref={wysiwygRef}
                       docId={store.session.docId}
                       markdown={body}
+                      isDark={isDarkTheme}
                       typewriterMode={store.typewriterMode}
                       scrollContainerRef={canvasScrollRef}
                       scrollToLine={store.pendingScrollLine}
@@ -581,7 +582,10 @@ export function App() {
                       onNotify={(msg) => store.notify(msg)}
                     />
 
-                    <RichPreviewPanel blocks={store.richBlocks} isDark={isDarkTheme} />
+                    <RichPreviewPanel
+                      blocks={store.richBlocks.filter((b) => b.kind === 'math')}
+                      isDark={isDarkTheme}
+                    />
                   </div>
                 ) : (
                   <div className="flex-1 min-h-0">
@@ -680,6 +684,7 @@ export function App() {
                       <MilkdownEditor
                         docId={`${store.splitSession.docId}_split`}
                         markdown={splitBody}
+                        isDark={isDarkTheme}
                         typewriterMode={false}
                         scrollContainerRef={splitScrollRef}
                         scrollToLine={null}

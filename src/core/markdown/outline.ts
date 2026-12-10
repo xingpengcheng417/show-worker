@@ -1,5 +1,10 @@
 import type { DocumentStats, OutlineNode, RichBlockItem } from '@/core/models';
 import { normalizeToLf } from './eol';
+import {
+  detectUntaggedDiagram,
+  isExplicitDiagramLanguage,
+  normalizeFenceLang,
+} from './mermaidCompat';
 
 /**
  * 从 Markdown 正文提取标题大纲，自动忽略围栏代码块内的 `#` 注释行。
@@ -88,7 +93,7 @@ export function formatPosixRelativePath(
 }
 
 /**
- * 提取文档中的块级数学公式 (`$$...$$`) 与 Mermaid 图表块，供即时富媒体卡片渲染。
+ * 提取文档中的块级数学公式 (`$$...$$`) 与各类兼容流程图块（Mermaid / Flowchart / Sequence / 无标签流程图）。
  */
 export function extractRichBlocks(markdown: string): RichBlockItem[] {
   const lines = normalizeToLf(markdown).split('\n');
@@ -96,9 +101,10 @@ export function extractRichBlocks(markdown: string): RichBlockItem[] {
   let i = 0;
 
   while (i < lines.length) {
-    const line = lines[i].trim();
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
 
-    if (line === '$$') {
+    if (trimmed === '$$') {
       const startLine = i + 1;
       const buf: string[] = [];
       i += 1;
@@ -119,22 +125,49 @@ export function extractRichBlocks(markdown: string): RichBlockItem[] {
       continue;
     }
 
-    if (line.startsWith('```mermaid')) {
+    const fenceOpenMatch = rawLine.match(/^\s*((?:>\s*)*)(`{3,}|~{3,})\s*([^\s`~]*)/);
+    if (fenceOpenMatch) {
+      const quotePrefixCount = (fenceOpenMatch[1].match(/>/g) ?? []).length;
+      const fenceSeq = fenceOpenMatch[2];
+      const fenceChar = fenceSeq[0];
+      const fenceLen = fenceSeq.length;
+      const rawLang = fenceOpenMatch[3] ?? '';
       const startLine = i + 1;
       const buf: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        buf.push(lines[i]);
+
+      const closeFenceRe = new RegExp(`^\\s*(?:>\\s*)*\\${fenceChar}{${fenceLen},}\\s*$`);
+      while (i < lines.length && !closeFenceRe.test(lines[i])) {
+        let innerLine = lines[i];
+        if (quotePrefixCount > 0) {
+          for (let q = 0; q < quotePrefixCount; q += 1) {
+            innerLine = innerLine.replace(/^\s*>\s?/, '');
+          }
+        }
+        buf.push(innerLine);
         i += 1;
       }
+
       const source = buf.join('\n').trim();
+      const normLang = normalizeFenceLang(rawLang);
       if (source) {
-        items.push({
-          id: `mermaid-${startLine}`,
-          kind: 'mermaid',
-          source,
-          line: startLine,
-        });
+        if (isExplicitDiagramLanguage(rawLang)) {
+          items.push({
+            id: `mermaid-${startLine}`,
+            kind: 'mermaid',
+            language: normLang || 'mermaid',
+            source,
+            line: startLine,
+          });
+        } else if ((!normLang || normLang === 'diagram') && detectUntaggedDiagram(source) !== null) {
+          items.push({
+            id: `mermaid-${startLine}`,
+            kind: 'mermaid',
+            language: normLang || 'mermaid',
+            source,
+            line: startLine,
+          });
+        }
       }
       i += 1;
       continue;
