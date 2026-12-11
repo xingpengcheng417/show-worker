@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Info,
   Maximize2,
+  Minimize2,
   Minus,
   NotebookPen,
   PanelLeft,
@@ -85,7 +86,39 @@ export function TitleBar({
   const isApple = isApplePlatform(platform);
   const isWindows = platform === 'windows' || platform === 'web';
   const [shareMenuOpen, setShareMenuOpen] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
   const shareMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isWindows) return;
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+
+    void windowControls
+      .isMaximized()
+      .then((maximized) => {
+        if (!disposed) setIsMaximized(maximized);
+      })
+      .catch(() => undefined);
+
+    void windowControls
+      .onMaximizedChange((maximized) => {
+        if (!disposed) setIsMaximized(maximized);
+      })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          cleanup = unlisten;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [isWindows]);
 
   useEffect(() => {
     if (!shareMenuOpen) return;
@@ -483,11 +516,24 @@ export function TitleBar({
             </button>
             <button
               type="button"
-              onClick={() => void windowControls.toggleMaximize()}
+              onClick={() => {
+                void windowControls.toggleMaximize().then(async () => {
+                  try {
+                    setIsMaximized(await windowControls.isMaximized());
+                  } catch {
+                    // ignore
+                  }
+                });
+              }}
               className="w-8 h-7 flex items-center justify-center rounded hover:opacity-80 cursor-pointer"
-              title="最大化 / 还原"
+              title={isMaximized ? '向下还原' : '最大化'}
+              aria-label={isMaximized ? '向下还原' : '最大化'}
             >
-              <Maximize2 className="w-3.5 h-3.5" />
+              {isMaximized ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
             </button>
             <button
               type="button"

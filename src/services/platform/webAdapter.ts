@@ -407,6 +407,19 @@ export const webWindowControls: WindowControls = {
       await document.exitFullscreen?.().catch(() => undefined);
     }
   },
+  async isMaximized() {
+    return Boolean(document.fullscreenElement);
+  },
+  async onMaximizedChange(cb) {
+    const sync = () => {
+      cb(Boolean(document.fullscreenElement));
+    };
+    sync();
+    document.addEventListener('fullscreenchange', sync);
+    return () => {
+      document.removeEventListener('fullscreenchange', sync);
+    };
+  },
   async close() {
     // 浏览器预览环境空操作
   },

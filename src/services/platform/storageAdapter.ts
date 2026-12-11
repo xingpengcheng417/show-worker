@@ -64,6 +64,8 @@ export interface StorageAdapter {
 export interface WindowControls {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
+  isMaximized(): Promise<boolean>;
+  onMaximizedChange(cb: (maximized: boolean) => void): Promise<() => void>;
   close(): Promise<void>;
   printPage(): void;
 }

@@ -120,6 +120,40 @@ export const tauriWindowControls: WindowControls = {
   async toggleMaximize() {
     await getCurrentWindow().toggleMaximize();
   },
+  async isMaximized() {
+    try {
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
+  },
+  async onMaximizedChange(cb) {
+    const win = getCurrentWindow();
+    let disposed = false;
+    const sync = async () => {
+      try {
+        const maximized = await win.isMaximized();
+        if (!disposed) {
+          cb(maximized);
+        }
+      } catch {
+        // ignore transient window query failure
+      }
+    };
+
+    void sync();
+    const unlisten = await win.onResized(() => {
+      void sync();
+    });
+    if (disposed) {
+      unlisten();
+      return () => {};
+    }
+    return () => {
+      disposed = true;
+      unlisten();
+    };
+  },
   async close() {
     await getCurrentWindow().close();
   },
