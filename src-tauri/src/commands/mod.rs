@@ -126,7 +126,8 @@ pub async fn fs_list_tree(root_uri: String) -> Result<Vec<FileNode>, String> {
 
 #[tauri::command]
 pub fn doc_read(uri: String, state: State<'_, AppState>) -> Result<DocReadPayload, String> {
-    let path = PathBuf::from(&uri);
+    let raw_path = PathBuf::from(&uri);
+    let path = fs::canonicalize(&raw_path).unwrap_or(raw_path);
     let payload = DesktopFsAdapter.read_doc(&path)?;
     if let Ok(mut map) = state.doc_paths.lock() {
         map.insert(make_doc_id(&payload.uri), path);
@@ -144,8 +145,15 @@ pub fn doc_create(
     parent_dir_uri: String,
     file_name: String,
     initial_content: String,
+    state: State<'_, AppState>,
 ) -> Result<FileNode, String> {
-    DesktopFsAdapter.create_doc(&PathBuf::from(parent_dir_uri), &file_name, &initial_content)
+    let node =
+        DesktopFsAdapter.create_doc(&PathBuf::from(parent_dir_uri), &file_name, &initial_content)?;
+    if let Ok(mut map) = state.doc_paths.lock() {
+        let p = PathBuf::from(&node.uri);
+        map.insert(make_doc_id(&node.uri), fs::canonicalize(&p).unwrap_or(p));
+    }
+    Ok(node)
 }
 
 #[tauri::command]
@@ -154,8 +162,19 @@ pub fn fs_delete(uri: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn fs_rename(uri: String, new_name: String) -> Result<FileNode, String> {
-    DesktopFsAdapter.rename_node(&PathBuf::from(uri), &new_name)
+pub fn fs_rename(
+    uri: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<FileNode, String> {
+    let node = DesktopFsAdapter.rename_node(&PathBuf::from(uri), &new_name)?;
+    if node.kind == "file" {
+        if let Ok(mut map) = state.doc_paths.lock() {
+            let p = PathBuf::from(&node.uri);
+            map.insert(make_doc_id(&node.uri), fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    Ok(node)
 }
 
 #[tauri::command]

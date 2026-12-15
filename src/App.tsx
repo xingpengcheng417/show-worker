@@ -570,6 +570,7 @@ export function App() {
                     <MilkdownEditor
                       ref={wysiwygRef}
                       docId={store.session.docId}
+                      assetDocId={store.session.docId}
                       markdown={body}
                       isDark={isDarkTheme}
                       typewriterMode={store.typewriterMode}
@@ -683,6 +684,7 @@ export function App() {
                     >
                       <MilkdownEditor
                         docId={`${store.splitSession.docId}_split`}
+                        assetDocId={store.splitSession.docId}
                         markdown={splitBody}
                         isDark={isDarkTheme}
                         typewriterMode={false}

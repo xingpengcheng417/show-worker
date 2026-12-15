@@ -15,6 +15,8 @@ import {
   formatPosixRelativePath,
 } from '@/core/markdown/outline';
 import { formatShortcut, isApplePlatform } from '@/core/shortcuts/keymap';
+import { parseHtmlImgTag } from '@/editor/wysiwyg/imageNodeView';
+import { tauriStorageAdapter } from '@/services/platform/tauriAdapter';
 
 describe('EOL 换行符检测与保真', () => {
   it('能正确识别 LF 与 CRLF 并原样还原', () => {
@@ -255,10 +257,54 @@ describe('大纲提取、富文本块与 POSIX 路径', () => {
 });
 
 describe('跨平台快捷键映射', () => {
-  it('区分 Apple 与 Windows 修饰键文案', () => {
+  it('跨平台快捷键区分 Apple 与 Windows 修饰键文案', () => {
     expect(isApplePlatform('macos')).toBe(true);
     expect(isApplePlatform('windows')).toBe(false);
     expect(formatShortcut('Mod+Shift+F', 'macos')).toBe('⌘+⇧+F');
     expect(formatShortcut('Mod+/', 'windows')).toBe('Ctrl+/');
+  });
+
+  it('正确解析本地相对路径、含加号中文图片路径与行内 HTML img 标签', () => {
+    expect(tauriStorageAdapter.resolveAssetUrl('doc_1', 'https://example.com/a.png')).toBe(
+      'https://example.com/a.png',
+    );
+    expect(tauriStorageAdapter.resolveAssetUrl('doc_1', 'data:image/png;base64,AAA')).toBe(
+      'data:image/png;base64,AAA',
+    );
+    expect(tauriStorageAdapter.resolveAssetUrl('doc_1', '//cdn.example.com/a.png')).toBe(
+      'https://cdn.example.com/a.png',
+    );
+
+    const plusImgUrl = tauriStorageAdapter.resolveAssetUrl(
+      'doc_1',
+      './HES后端微服务架构图_1+4+1.png',
+    );
+    expect(plusImgUrl).toContain('md-asset');
+    expect(decodeURIComponent(plusImgUrl)).toContain('doc_1/./HES后端微服务架构图_1+4+1.png');
+
+    const parentRelUrl = tauriStorageAdapter.resolveAssetUrl('doc_1', '<../images/a b.svg>');
+    expect(decodeURIComponent(parentRelUrl)).toContain('doc_1/../images/a b.svg');
+
+    const fileUriUrl = tauriStorageAdapter.resolveAssetUrl('doc_1', 'file:///C:/tmp/arch 1+1.png');
+    expect(decodeURIComponent(fileUriUrl)).toContain('doc_1/file:///C:/tmp/arch 1+1.png');
+
+    expect(
+      parseHtmlImgTag('<img src="./HES后端_1+4+1.svg" alt="架构图" width="80%" />'),
+    ).toEqual({
+      src: './HES后端_1+4+1.svg',
+      alt: '架构图',
+      title: '',
+      width: '80%',
+      height: undefined,
+    });
+    expect(parseHtmlImgTag("<img src='../assets/pic.png' width=640 height=480>")).toEqual({
+      src: '../assets/pic.png',
+      alt: '',
+      title: '',
+      width: '640',
+      height: '480',
+    });
+    expect(parseHtmlImgTag('<span>hello</span>')).toBeNull();
+    expect(parseHtmlImgTag('<img alt="no src" />')).toBeNull();
   });
 });

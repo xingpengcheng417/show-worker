@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' md-asset: data: blob:; style-src 'self' 'unsafe-inline'; img-src 'self' md-asset: data: blob: https:; font-src 'self' data:;"
+      "csp": "default-src 'self' md-asset: http://md-asset.localhost https://md-asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; img-src 'self' md-asset: http://md-asset.localhost https://md-asset.localhost data: blob: http: https:; font-src 'self' data:;"
     }
   },
   "bundle": {

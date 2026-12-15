@@ -30,7 +30,9 @@ import { Sparkles } from 'lucide-react';
 import { InlineAiPopover } from '@/components/InlineAiPopover';
 import { setMermaidTheme } from '@/core/markdown/mermaidRenderer';
 import { tryConvertTsvToMarkdownTable } from '@/core/markdown/smartPaste';
+import { storageAdapter } from '@/services/platform';
 import { createDiagramCodeBlockView } from './diagramNodeView';
+import { createHtmlImageNodeView, createImageNodeView } from './imageNodeView';
 
 export interface MilkdownEditorHandle {
   insertMarkdownBlock: (markdownSnippet: string) => void;
@@ -41,6 +43,7 @@ export interface MilkdownEditorHandle {
 
 interface MilkdownEditorProps {
   docId: string;
+  assetDocId?: string;
   markdown: string;
   isDark?: boolean;
   typewriterMode: boolean;
@@ -57,6 +60,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
   function MilkdownEditor(
     {
       docId,
+      assetDocId,
       markdown,
       isDark = false,
       typewriterMode,
@@ -81,12 +85,15 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
     const onSaveImageRef = useRef(onSaveImage);
     const onNotifyRef = useRef(onNotify);
     const typewriterRef = useRef(typewriterMode);
+    const resolveImageSrcRef = useRef<(rawSrc: string) => string>((rawSrc) => rawSrc);
 
     onChangeRef.current = onChange;
     onOpenSlashRef.current = onOpenSlashMenu;
     onSaveImageRef.current = onSaveImage;
     onNotifyRef.current = onNotify;
     typewriterRef.current = typewriterMode;
+    resolveImageSrcRef.current = (rawSrc: string) =>
+      storageAdapter.resolveAssetUrl(assetDocId || docId, rawSrc);
 
     const [inTable, setInTable] = useState(false);
     const [aiPopoverOpen, setAiPopoverOpen] = useState(false);
@@ -222,7 +229,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
           const clone = proseEl.cloneNode(true) as HTMLElement;
           clone
             .querySelectorAll(
-              '.sw-diagram-toolbar, .sw-diagram-source, .sw-diagram-error, .ProseMirror-trailingBreak',
+              '.sw-diagram-toolbar, .sw-diagram-source, .sw-diagram-error, .sw-image-fallback, .ProseMirror-trailingBreak',
             )
             .forEach((el) => el.remove());
           clone.querySelectorAll('[contenteditable]').forEach((el) => {
@@ -280,6 +287,8 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
         })
         .use(commonmark)
         .use(createDiagramCodeBlockView(onNotifyRef))
+        .use(createImageNodeView(resolveImageSrcRef))
+        .use(createHtmlImageNodeView(resolveImageSrcRef))
         .use(gfm)
         .use(history)
         .use(listener)

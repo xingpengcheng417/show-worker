@@ -242,8 +242,46 @@ body,
 
 .showworker-prose .milkdown .ProseMirror img {
   max-width: 100%;
+  height: auto;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
+}
+
+.sw-image-wrap {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: middle;
+}
+
+.sw-markdown-img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  cursor: zoom-in;
+}
+
+.sw-image-fallback {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(245, 158, 11, 0.45);
+  background-color: rgba(245, 158, 11, 0.08);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.sw-image-lightbox-img {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  vertical-align: middle;
 }
 
 /* Mermaid / Flowchart / Sequence 就地流程图容器样式 */

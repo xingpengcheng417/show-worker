@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { formatPosixRelativePath } from '@/core/markdown/outline';
@@ -93,15 +93,22 @@ export const tauriStorageAdapter: StorageAdapter = {
   },
 
   resolveAssetUrl(docId: string, relativePath: string): string {
-    if (/^(https?:|data:|md-asset:)/i.test(relativePath)) {
-      return relativePath;
+    const cleaned = relativePath.trim().replace(/^<(.*)>$/, '$1').trim();
+    if (!cleaned || /^(https?:|data:|blob:|md-asset:)/i.test(cleaned)) {
+      return cleaned || relativePath;
     }
-    const cleanRel = formatPosixRelativePath(relativePath, false)
-      .split('/')
-      .filter((seg) => seg && seg !== '.')
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
-    return `md-asset://localhost/${encodeURIComponent(docId)}/${cleanRel}`;
+    if (cleaned.startsWith('//')) {
+      return `https:${cleaned}`;
+    }
+
+    const normalized = /^file:/i.test(cleaned)
+      ? cleaned.replace(/\\/g, '/')
+      : formatPosixRelativePath(cleaned, false);
+    const assetKey = `${docId}/${normalized}`;
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      return convertFileSrc(assetKey, 'md-asset');
+    }
+    return `md-asset://localhost/${encodeURIComponent(assetKey)}`;
   },
 
   async searchWorkspace(rootUri: string, query: string): Promise<SearchHit[]> {
