@@ -139,17 +139,54 @@
     toggleBtn.textContent = collapsed ? '展开' : '收起';
   });
 
+  function getChatGptEditorText(editor) {
+    if (!editor) return '';
+    const raw =
+      editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT'
+        ? editor.value || ''
+        : editor.innerText || editor.textContent || '';
+    return raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+  }
+
+  function isChatGptEditorFilled(editor, promptText) {
+    if (!editor) return false;
+    const actualNoWs = getChatGptEditorText(editor).replace(/\s+/g, '');
+    const targetNoWs = String(promptText || '')
+      .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+      .replace(/\s+/g, '');
+    if (!targetNoWs) return true;
+    if (!actualNoWs) return false;
+    const minLen =
+      targetNoWs.length <= 20
+        ? Math.max(1, targetNoWs.length - 1)
+        : Math.max(12, Math.floor(targetNoWs.length * 0.5));
+    if (actualNoWs.length < minLen) return false;
+    return actualNoWs.includes(targetNoWs.slice(0, Math.min(10, targetNoWs.length)));
+  }
+
   function findChatGptEditor() {
     const selectors = [
       '#prompt-textarea[contenteditable="true"]',
+      '#prompt-textarea[contenteditable="plaintext-only"]',
       'div.ProseMirror[contenteditable="true"]',
       'textarea#prompt-textarea',
       'div[role="textbox"][contenteditable="true"]',
+      'div[role="textbox"][contenteditable="plaintext-only"]',
     ];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) {
-        return el;
+      const candidates = Array.from(document.querySelectorAll(sel));
+      for (const el of candidates) {
+        if (el.closest?.('#showworker-gpt-bridge-root')) continue;
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (
+          rect.width >= 80 &&
+          rect.height >= 16 &&
+          style.display !== 'none' &&
+          style.visibility !== 'hidden'
+        ) {
+          return el;
+        }
       }
     }
     return null;
@@ -158,21 +195,49 @@
   function findChatGptSendButton() {
     const selectors = [
       'button[data-testid="send-button"]',
-      'button[aria-label*="Send"]',
+      'button[aria-label*="Send prompt"]',
+      'button[aria-label*="Send message"]',
       'button[aria-label*="发送"]',
+      'button[aria-label*="Send"]',
     ];
     for (const sel of selectors) {
-      const btn = document.querySelector(sel);
-      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-        return btn;
+      const btns = Array.from(document.querySelectorAll(sel)).filter((btn) => {
+        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+        if (btn.hasAttribute('aria-haspopup') || btn.hasAttribute('aria-expanded')) return false;
+        if (btn.closest?.('#showworker-gpt-bridge-root, [role="menu"], [role="dialog"]')) return false;
+        const label = `${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`;
+        if (/feedback|反馈|stop|停止|voice|语音|mic|麦克风|model|模型/i.test(label)) return false;
+        const rect = btn.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      });
+      if (btns.length > 0) {
+        return btns[btns.length - 1];
       }
     }
     return null;
   }
 
-  function fillPromptIntoChatGpt(promptText) {
-    const editor = findChatGptEditor();
-    if (!editor) return false;
+  function selectAllInChatGptEditor(editor, clearExisting = false) {
+    editor.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (clearExisting && getChatGptEditorText(editor).length > 0) {
+        document.execCommand('delete', false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function fillPromptIntoChatGptAsync(promptText) {
+    let editor = findChatGptEditor();
+    if (!editor) return { ok: false, method: 'no-editor' };
     editor.focus();
 
     if (editor.tagName === 'TEXTAREA') {
@@ -185,25 +250,76 @@
       } else {
         editor.value = promptText;
       }
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
+      editor.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }),
+      );
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(120);
+      editor = findChatGptEditor() || editor;
+      return { ok: isChatGptEditorFilled(editor, promptText), method: 'textarea' };
     }
 
-    // ProseMirror contenteditable
-    editor.innerHTML = '';
-    const lines = promptText.split('\n');
-    for (const line of lines) {
-      const p = document.createElement('p');
-      if (line.length === 0) {
-        p.appendChild(document.createElement('br'));
-      } else {
-        p.textContent = line;
+    const verifyStable = async () => {
+      await sleep(150);
+      let cur = findChatGptEditor();
+      if (!isChatGptEditorFilled(cur, promptText)) return false;
+      await sleep(90);
+      cur = findChatGptEditor();
+      return isChatGptEditorFilled(cur, promptText);
+    };
+
+    try {
+      selectAllInChatGptEditor(editor, getChatGptEditorText(editor).length > 0);
+      if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', promptText);
+        editor.dispatchEvent(
+          new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }),
+        );
+        if (await verifyStable()) return { ok: true, method: 'paste' };
       }
-      editor.appendChild(p);
+    } catch {
+      // fallback
     }
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
-    editor.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
+
+    try {
+      editor = findChatGptEditor();
+      if (editor) {
+        selectAllInChatGptEditor(editor, getChatGptEditorText(editor).length > 0);
+        document.execCommand('insertText', false, promptText);
+        if (await verifyStable()) return { ok: true, method: 'execCommand' };
+      }
+    } catch {
+      // fallback
+    }
+
+    try {
+      editor = findChatGptEditor();
+      if (editor) {
+        editor.focus();
+        const frag = document.createDocumentFragment();
+        const lines = promptText.split('\n');
+        for (const line of lines) {
+          const p = document.createElement('p');
+          if (line.length === 0) {
+            p.appendChild(document.createElement('br'));
+          } else {
+            p.textContent = line;
+          }
+          frag.appendChild(p);
+        }
+        editor.replaceChildren(frag);
+        editor.dispatchEvent(
+          new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: promptText }),
+        );
+        editor.dispatchEvent(new Event('change', { bubbles: true }));
+        if (await verifyStable()) return { ok: true, method: 'dom' };
+      }
+    } catch {
+      // ignore
+    }
+
+    return { ok: false, method: 'failed' };
   }
 
   function htmlNodeToMarkdown(node) {
@@ -406,16 +522,23 @@
     }, 900);
   }
 
-  function editorStillHasText() {
+  function editorStillHasText(expectedPrompt = '') {
     const editor = findChatGptEditor();
     if (!editor) return false;
-    const text = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent || '';
-    return text.trim().length > 20;
+    if (expectedPrompt) return isChatGptEditorFilled(editor, expectedPrompt);
+    return getChatGptEditorText(editor).length > 0;
   }
 
-  function triggerEnterOnChatGptEditor() {
+  function triggerEnterOnChatGptEditor(expectedPrompt = '') {
     const editor = findChatGptEditor();
     if (!editor) return;
+    if (
+      expectedPrompt
+        ? !isChatGptEditorFilled(editor, expectedPrompt)
+        : getChatGptEditorText(editor).length === 0
+    ) {
+      return;
+    }
     editor.focus();
     const evInit = {
       key: 'Enter',
@@ -532,30 +655,40 @@
 
   async function submitChatGptWithNetworkRetry(promptText, baseline) {
     const maxRounds = 4;
+    let anyFillSucceeded = false;
+
     for (let round = 1; round <= maxRounds; round += 1) {
       if (hasChatGptSubmissionStarted(baseline)) {
-        return true;
+        return { submitted: true, filled: true };
       }
 
-      if (!editorStillHasText()) {
+      if (!editorStillHasText(promptText)) {
         setStatus(
           round === 1
             ? '✍️ 正在填入日报素材...'
-            : `⏳ 页面刚加载完毕，第 ${round}/${maxRounds} 次重新填入并提交...`,
+            : `⏳ 输入框尚未保留内容，第 ${round}/${maxRounds} 次重新填入并提交...`,
         );
-        const filled = fillPromptIntoChatGpt(promptText);
-        if (!filled) {
-          await sleep(1200);
+        const fillRes = await fillPromptIntoChatGptAsync(promptText);
+        if (!fillRes.ok) {
+          await sleep(1000);
           continue;
         }
-        await sleep(450);
+        anyFillSucceeded = true;
+        await sleep(350);
+      } else {
+        anyFillSucceeded = true;
+      }
+
+      if (!editorStillHasText(promptText)) {
+        await sleep(600);
+        continue;
       }
 
       const sendBtn = await waitForChatGptSendButtonReady(round === 1 ? 6000 : 4500);
-      if (sendBtn) {
+      if (sendBtn && editorStillHasText(promptText)) {
         sendBtn.click();
-      } else {
-        triggerEnterOnChatGptEditor();
+      } else if (editorStillHasText(promptText)) {
+        triggerEnterOnChatGptEditor(promptText);
       }
 
       const confirmDeadline = Date.now() + 4800;
@@ -563,20 +696,27 @@
       while (Date.now() < confirmDeadline) {
         await sleep(350);
         if (hasChatGptSubmissionStarted(baseline)) {
-          return true;
+          return { submitted: true, filled: true };
         }
-        if (!triedEnterFallback && Date.now() > confirmDeadline - 3600 && editorStillHasText()) {
+        if (
+          !triedEnterFallback &&
+          Date.now() > confirmDeadline - 3600 &&
+          editorStillHasText(promptText)
+        ) {
           triedEnterFallback = true;
-          triggerEnterOnChatGptEditor();
+          triggerEnterOnChatGptEditor(promptText);
         }
       }
 
       if (round < maxRounds) {
-        setStatus(`⏳ 网络较慢未确认发出，正在进行第 ${round + 1}/${maxRounds} 次自动重试...`);
-        await sleep(1200);
+        setStatus(`⏳ 暂未确认发出，正在进行第 ${round + 1}/${maxRounds} 次自动重试...`);
+        await sleep(1000);
       }
     }
-    return hasChatGptSubmissionStarted(baseline);
+    return {
+      submitted: hasChatGptSubmissionStarted(baseline),
+      filled: anyFillSucceeded || editorStillHasText(promptText),
+    };
   }
 
   async function executePendingPrompt(pending, alreadyConsumed = false) {
@@ -604,8 +744,8 @@
         pathname: window.location.pathname,
       };
 
-      const ok = fillPromptIntoChatGpt(pending.prompt);
-      if (!ok) {
+      const fillRes = await fillPromptIntoChatGptAsync(pending.prompt);
+      if (!fillRes.ok && !findChatGptEditor()) {
         setStatus('检测到待投递素材，但未找到 ChatGPT 输入框，请进入聊天页后点「拉取并填入日报素材」。');
         return;
       }
@@ -635,32 +775,42 @@
         });
       }
 
+      const taskMeta = {
+        taskKind: pending.taskKind || '',
+        requestId: pending.requestId || '',
+      };
+
       if (pending.autoSubmit) {
-        await sleep(500);
-        const submitted = await submitChatGptWithNetworkRetry(pending.prompt, baseline);
-        const taskMeta = {
-          taskKind: pending.taskKind || '',
-          requestId: pending.requestId || '',
-        };
-        if (submitted) {
+        await sleep(350);
+        const result = await submitChatGptWithNetworkRetry(pending.prompt, baseline);
+        if (result.submitted) {
           if (pending.autoReturn) {
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           } else {
             setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 素材，完成后点击下方按钮回传。`);
           }
+        } else if (!result.filled) {
+          if (pending.autoReturn) {
+            startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
+          }
+          setStatus(
+            '⚠️ 未能自动写入 ChatGPT 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴并发送（发送后将自动回传）！',
+          );
         } else {
-          if (!editorStillHasText()) {
-            fillPromptIntoChatGpt(pending.prompt);
+          if (!editorStillHasText(pending.prompt)) {
+            await fillPromptIntoChatGptAsync(pending.prompt);
           }
           if (pending.autoReturn) {
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           }
           setStatus(
-            `⚠️ 网络较慢导致自动提交未确认成功，日报素材已保留在输入框中；网络恢复后手动点发送即可自动回传！`,
+            '⚠️ 自动点击发送未确认成功，日报素材已保留在输入框中；请手动点发送，完成后将自动回传！',
           );
         }
-      } else {
+      } else if (fillRes.ok) {
         setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+      } else {
+        setStatus('⚠️ 未能自动写入 ChatGPT 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴。');
       }
     } finally {
       isExecutingPrompt = false;

@@ -147,27 +147,247 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function isElementVisible(el) {
+    if (!el) return false;
+    if (el.getAttribute?.('aria-hidden') === 'true') return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
+  function queryAllCandidatesDeep(selectors) {
+    const seen = new Set();
+    const results = [];
+
+    const collect = (root) => {
+      for (const sel of selectors) {
+        let nodes = [];
+        try {
+          nodes = Array.from(root.querySelectorAll(sel));
+        } catch {
+          continue;
+        }
+        for (const el of nodes) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            results.push(el);
+          }
+        }
+      }
+    };
+
+    collect(document);
+    if (results.length > 0) return results;
+
+    // 兜底：若页面使用 Web Component open shadowRoot 包裹输入框，跳过本扩展自身根节点
+    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+    let cur = walker.currentNode;
+    while (cur) {
+      if (cur.id !== 'showworker-gemini-bridge-root' && cur.shadowRoot) {
+        collect(cur.shadowRoot);
+      }
+      cur = walker.nextNode();
+    }
+    return results;
+  }
+
+  function getEditorText(editor) {
+    if (!editor) return '';
+    const raw =
+      editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT'
+        ? editor.value || ''
+        : editor.innerText || editor.textContent || '';
+    return raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').trim();
+  }
+
+  function isEditorFilledWithPrompt(editor, promptText) {
+    if (!editor) return false;
+    const actualNoWs = getEditorText(editor).replace(/\s+/g, '');
+    const targetNoWs = String(promptText || '')
+      .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+      .replace(/\s+/g, '');
+    if (!targetNoWs) return true;
+    if (!actualNoWs) return false;
+
+    const minLen =
+      targetNoWs.length <= 20
+        ? Math.max(1, targetNoWs.length - 1)
+        : Math.max(12, Math.floor(targetNoWs.length * 0.5));
+    if (actualNoWs.length < minLen) return false;
+
+    // 防止输入框占位文案造成假阳性
+    const probeLen = Math.min(10, targetNoWs.length);
+    const probe = targetNoWs.slice(0, probeLen);
+    return actualNoWs.includes(probe);
+  }
+
   function findGeminiEditor() {
     const selectors = [
       'rich-textarea .ql-editor[contenteditable="true"]',
-      'div.ql-editor[contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
+      'rich-textarea [contenteditable="plaintext-only"]',
+      'rich-textarea [contenteditable=""]',
+      'div.ql-editor[contenteditable="true"]',
       'div[role="textbox"][contenteditable="true"]',
+      'div[role="textbox"][contenteditable="plaintext-only"]',
+      'div[role="textbox"][contenteditable=""]',
+      '[contenteditable="true"][aria-label]',
+      '[contenteditable="true"][data-placeholder]',
+      '[contenteditable="plaintext-only"]',
       'textarea[aria-label]',
+      'textarea[placeholder]',
+      'textarea',
     ];
-    for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) {
-        return el;
+    const all = queryAllCandidatesDeep(selectors).filter((el) => {
+      if (el.closest?.('#showworker-gemini-bridge-root')) return false;
+      if (el.closest?.('nav, aside, [role="menu"], [role="listbox"], .cdk-overlay-container')) {
+        return false;
+      }
+      if (el.disabled || el.readOnly || el.getAttribute?.('aria-disabled') === 'true') {
+        return false;
+      }
+      if (!isElementVisible(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 80 && rect.height >= 16;
+    });
+    if (all.length === 0) return null;
+
+    let bestEl = null;
+    let bestScore = -Infinity;
+    for (const el of all) {
+      let score = 0;
+      const rect = el.getBoundingClientRect();
+      const hint = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('data-placeholder') || ''}`;
+      if (el.closest?.('rich-textarea')) score += 100;
+      if (el.classList?.contains('ql-editor')) score += 50;
+      if (el.getAttribute?.('role') === 'textbox') score += 40;
+      if (/输入|提示|问|关联应用|prompt|ask|gemini|message|skill|@/i.test(hint)) score += 60;
+      if (/搜索|查找|筛选|search|filter/i.test(hint)) score -= 220;
+      if (el.closest?.('[role="dialog"]')) score -= 80;
+      score += Math.min(40, rect.width / 30);
+      score += Math.min(20, rect.top / 60);
+      if (score > bestScore) {
+        bestScore = score;
+        bestEl = el;
       }
     }
-    return null;
+    return bestEl;
+  }
+
+  function getButtonVisibleLabel(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    clone
+      .querySelectorAll(
+        'mat-icon, svg, .google-symbols, .material-symbols-outlined, .material-icons, [aria-hidden="true"], .cdk-visually-hidden, .sr-only',
+      )
+      .forEach((n) => n.remove());
+    return (clone.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function getButtonIconName(btn) {
+    const icon = btn.querySelector(
+      'mat-icon, [fonticon], [data-mat-icon-name], .google-symbols, .material-symbols-outlined, .material-icons',
+    );
+    return (
+      icon?.getAttribute('fonticon') ||
+      icon?.getAttribute('data-mat-icon-name') ||
+      icon?.textContent ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+  }
+
+  const NON_SEND_LABEL_RE =
+    /麦克风|语音|听写|mic|voice|dictat|添加|上传|附件|图片|文件|add|upload|attach|plus|展开|收起|expand|collapse|工具|tools|停止|stop|模型|模式|思考|选择|切换|设置|反馈|帮助|下载|新对话|复制|编辑|分享|取消|关闭|对话|任务|自动|日常|深入|复杂|model|mode|picker|selector|dropdown|menu|think|reason|effort|agent|skill|feedback|help|download|setting|new.?chat|copy|edit|share|cancel|close|neon|carbon|helium|flash|live|audio|camera|screen/i;
+  const EXPLICIT_SEND_LABEL_RE = /^(?:发送|发送消息|提交|send|send\s*message|send\s*prompt|submit)$/i;
+  const SEND_ICON_NAMES = new Set([
+    'send',
+    'send_rounded',
+    'arrow_upward',
+    'arrow_upward_alt',
+    'north',
+    'arrow_forward',
+  ]);
+
+  function isForbiddenSendButton(btn) {
+    if (!btn) return true;
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return true;
+    if (!isElementVisible(btn)) return true;
+    if (
+      btn.closest?.(
+        '#showworker-gemini-bridge-root, [role="menu"], [role="listbox"], [role="dialog"], .cdk-overlay-container, mat-menu-panel, nav, aside, bard-mode-switcher, model-picker, [data-test-id*="mode-switcher"], [data-test-id*="model-picker"]',
+      )
+    ) {
+      return true;
+    }
+
+    // 严禁点击下拉触发器（例如新版 Gemini 输入栏里的 `Neon 高 ^` 模型选择按钮）与标签切换按钮
+    if (btn.hasAttribute('aria-haspopup') || btn.hasAttribute('aria-expanded')) {
+      return true;
+    }
+    const role = (btn.getAttribute('role') || '').toLowerCase();
+    if (['tab', 'radio', 'menuitem', 'option', 'switch', 'combobox', 'listbox'].includes(role)) {
+      return true;
+    }
+
+    const clsAndTest = `${btn.className || ''} ${btn.getAttribute('data-test-id') || ''} ${btn.getAttribute('data-testid') || ''}`;
+    if (/mode-switch|model-pick|picker|dropdown|menu-trigger|bard-mode|feedback/i.test(clsAndTest)) {
+      return true;
+    }
+
+    const ariaMeta = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''} ${btn.getAttribute('title') || ''}`.trim();
+    const visibleLabel = getButtonVisibleLabel(btn);
+
+    if (visibleLabel && !EXPLICIT_SEND_LABEL_RE.test(visibleLabel)) {
+      return true;
+    }
+    if (
+      ariaMeta &&
+      NON_SEND_LABEL_RE.test(ariaMeta) &&
+      !/发送消息|发送给|send\s*message|send\s*prompt|send\s*to/i.test(ariaMeta)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function findComposerContainer(editor) {
+    if (!editor) return null;
+    const semantic = editor.closest?.(
+      'input-container, .input-area-container, .text-input-field, .input-box, form, fieldset',
+    );
+    if (semantic) return semantic;
+
+    let node = editor.parentElement;
+    for (let depth = 0; depth < 6 && node && node !== document.body; depth += 1) {
+      const btnCount = node.querySelectorAll('button').length;
+      const rect = node.getBoundingClientRect();
+      if (btnCount >= 2 && rect.height <= 260 && rect.width >= 200) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return editor.parentElement?.parentElement?.parentElement || null;
   }
 
   function findGeminiSendButton() {
+    const editor = findGeminiEditor();
+    const editorRect = editor ? editor.getBoundingClientRect() : null;
+    const container = findComposerContainer(editor);
+
     const selectors = [
       'button.send-button',
+      '.send-button-container button',
+      'send-button button',
       'button[data-test-id*="send"]',
+      'button[data-testid*="send"]',
+      'button[data-test-id*="submit"]',
+      'button[data-testid*="submit"]',
       'button[aria-label*="发送"]',
       'button[aria-label*="提交"]',
       'button[aria-label*="Send"]',
@@ -178,63 +398,95 @@
       'button[mattooltip*="Submit"]',
     ];
     for (const sel of selectors) {
-      const btn = document.querySelector(sel);
-      if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-        return btn;
+      const buttons = queryAllCandidatesDeep([sel]).filter((btn) => !isForbiddenSendButton(btn));
+      if (buttons.length > 0) {
+        if (container) {
+          const inContainer = buttons.find((b) => container.contains(b));
+          if (inContainer) return inContainer;
+        }
+        return buttons[buttons.length - 1];
       }
     }
 
-    // 兼容新版 Gemini 界面（圆形蓝底 ↑ 提交按钮）
-    const iconBtns = Array.from(document.querySelectorAll('button')).filter((btn) => {
-      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-      if (btn.offsetParent === null) return false;
-      const icon = btn.querySelector('mat-icon, [fonticon], [data-mat-icon-name]');
-      const iconName = (
-        icon?.getAttribute('fonticon') ||
-        icon?.getAttribute('data-mat-icon-name') ||
-        icon?.textContent ||
-        ''
-      )
-        .trim()
-        .toLowerCase();
-      return iconName === 'send' || iconName === 'arrow_upward' || iconName === 'north';
+    // 兼容新版 Gemini 界面（圆形 ↑ / 纸飞机图标提交按钮）
+    const iconBtns = queryAllCandidatesDeep(['button']).filter((btn) => {
+      if (isForbiddenSendButton(btn)) return false;
+      const iconName = getButtonIconName(btn);
+      return SEND_ICON_NAMES.has(iconName);
     });
     if (iconBtns.length > 0) {
+      if (container) {
+        const inContainer = iconBtns.find((b) => container.contains(b));
+        if (inContainer) return inContainer;
+      }
       return iconBtns[iconBtns.length - 1];
     }
 
-    // 兜底：在输入框所属容器内找最右侧可用且非语音/加号的按钮
-    const editor = findGeminiEditor();
-    const container =
-      editor?.closest('input-container, .input-area-container, .text-input-field, form, fieldset') ||
-      editor?.parentElement?.parentElement?.parentElement;
-    if (container) {
+    // 仅在输入框确实已有文本时，才允许在输入栏右侧寻找紧凑的纯图标 submit / 发送按钮（绝不误点 `Neon 高 ^` 模型菜单）
+    if (container && editor && getEditorText(editor).length > 0) {
       const candidates = Array.from(container.querySelectorAll('button')).filter((btn) => {
-        if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-        if (btn.offsetParent === null) return false;
-        const meta = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''} ${btn.textContent || ''}`;
-        if (/麦克风|语音|mic|voice|添加|上传|add|upload|plus|展开|expand|工具|tools|停止|stop/i.test(meta)) {
-          return false;
-        }
-        return true;
+        if (isForbiddenSendButton(btn)) return false;
+        const rect = btn.getBoundingClientRect();
+        const isCompactIcon = rect.width <= 60 && rect.height <= 60 && Math.abs(rect.width - rect.height) <= 18;
+        const isRightSide = editorRect ? rect.left >= editorRect.left + editorRect.width * 0.45 : true;
+        const isSubmit = (btn.getAttribute('type') || '').toLowerCase() === 'submit';
+        const hasIcon = Boolean(
+          btn.querySelector(
+            'svg, mat-icon, [fonticon], [data-mat-icon-name], .google-symbols, .material-symbols-outlined, .material-icons',
+          ),
+        );
+        return isSubmit || (isCompactIcon && isRightSide && hasIcon && getButtonVisibleLabel(btn) === '');
       });
       if (candidates.length > 0) {
+        const submitBtn = candidates.find(
+          (b) => (b.getAttribute('type') || '').toLowerCase() === 'submit',
+        );
+        if (submitBtn) return submitBtn;
+        candidates.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
         return candidates[candidates.length - 1];
       }
     }
     return null;
   }
 
-  function editorStillHasText() {
+  function editorStillHasText(expectedPrompt = '') {
     const editor = findGeminiEditor();
     if (!editor) return false;
-    const text = editor.tagName === 'TEXTAREA' ? editor.value : editor.textContent || '';
-    return text.trim().length > 20;
+    if (expectedPrompt) {
+      return isEditorFilledWithPrompt(editor, expectedPrompt);
+    }
+    return getEditorText(editor).length > 0;
   }
 
-  function triggerEnterOnEditor() {
+  function dismissOpenOverlayMenus() {
+    const menuOpen = document.querySelector(
+      '.cdk-overlay-container [role="menu"], .cdk-overlay-container [role="listbox"], .cdk-overlay-backdrop-showing, [role="listbox"].mention-menu',
+    );
+    if (!menuOpen) return false;
+    const escInit = {
+      key: 'Escape',
+      code: 'Escape',
+      keyCode: 27,
+      which: 27,
+      bubbles: true,
+      cancelable: true,
+    };
+    (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', escInit));
+    document.dispatchEvent(new KeyboardEvent('keydown', escInit));
+    const backdrop = document.querySelector('.cdk-overlay-backdrop-showing');
+    if (backdrop) {
+      backdrop.click();
+    }
+    return true;
+  }
+
+  function triggerEnterOnEditor(expectedPrompt = '') {
     const editor = findGeminiEditor();
     if (!editor) return;
+    if (expectedPrompt ? !isEditorFilledWithPrompt(editor, expectedPrompt) : getEditorText(editor).length === 0) {
+      return;
+    }
+    dismissOpenOverlayMenus();
     editor.focus();
     const evInit = {
       key: 'Enter',
@@ -256,6 +508,7 @@
       '[data-test-id="user-query"]',
       '.user-query-container',
       '.query-text',
+      '[data-message-author-role="user"]',
     ];
     for (const sel of selectors) {
       const nodes = Array.from(document.querySelectorAll(sel)).filter(
@@ -318,12 +571,12 @@
       if (!nudged && Date.now() > deadline - timeoutMs + 1500) {
         nudged = true;
         const editor = findGeminiEditor();
-        if (editor) {
-          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        if (editor && getEditorText(editor).length > 0) {
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
           editor.dispatchEvent(new Event('change', { bubbles: true }));
         }
       }
-      await sleep(350);
+      await sleep(300);
     }
     return findGeminiSendButton();
   }
@@ -385,21 +638,56 @@
     }
   }
 
-  function fillPromptIntoEditor(promptText) {
-    const editor = findGeminiEditor();
-    if (!editor) {
-      return false;
-    }
+  function selectAllInEditor(editor, clearExisting = false) {
     editor.focus();
-
-    if (editor.tagName === 'TEXTAREA') {
-      editor.value = promptText;
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      editor.select?.();
+      if (clearExisting) {
+        try {
+          document.execCommand('delete', false);
+        } catch {
+          // ignore
+        }
+      }
+      return;
     }
 
-    // 针对 Quill / contenteditable 构造干净的段落节点并派发 input 事件
-    editor.innerHTML = '';
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (clearExisting && getEditorText(editor).length > 0) {
+        document.execCommand('delete', false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function setNativeTextareaValue(editor, promptText) {
+    const proto =
+      editor.tagName === 'INPUT'
+        ? window.HTMLInputElement.prototype
+        : window.HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) {
+      setter.call(editor, promptText);
+    } else {
+      editor.value = promptText;
+    }
+    editor.dispatchEvent(
+      new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }),
+    );
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function replaceEditorParagraphsSafe(editor, promptText) {
+    // 使用 replaceChildren 避免触发 Google Trusted Types 对 innerHTML 的拦截
+    const frag = document.createDocumentFragment();
     const lines = promptText.split('\n');
     for (const line of lines) {
       const p = document.createElement('p');
@@ -408,12 +696,121 @@
       } else {
         p.textContent = line;
       }
-      editor.appendChild(p);
+      frag.appendChild(p);
     }
-    editor.classList.remove('ql-blank');
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    editor.replaceChildren(frag);
+    editor.classList?.remove('ql-blank');
+    editor.dispatchEvent(
+      new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        inputType: 'insertFromPaste',
+        data: promptText,
+      }),
+    );
+    editor.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertFromPaste',
+        data: promptText,
+      }),
+    );
+    editor.dispatchEvent(new Event('compositionend', { bubbles: true }));
     editor.dispatchEvent(new Event('change', { bubbles: true }));
-    return true;
+  }
+
+  async function fillPromptIntoEditorAsync(promptText) {
+    if (dismissOpenOverlayMenus()) {
+      await sleep(120);
+    }
+
+    let editor = findGeminiEditor();
+    if (!editor) {
+      return { ok: false, method: 'no-editor' };
+    }
+
+    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+      editor.focus();
+      setNativeTextareaValue(editor, promptText);
+      await sleep(120);
+      editor = findGeminiEditor() || editor;
+      return {
+        ok: isEditorFilledWithPrompt(editor, promptText),
+        method: 'textarea',
+      };
+    }
+
+    const ensureCleanFocus = (el) => {
+      el.focus();
+      if (document.activeElement !== el) {
+        el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+        el.click();
+        el.focus();
+      }
+    };
+
+    const verifyStable = async () => {
+      await sleep(160);
+      let cur = findGeminiEditor();
+      if (!isEditorFilledWithPrompt(cur, promptText)) return false;
+      await sleep(100);
+      cur = findGeminiEditor();
+      return isEditorFilledWithPrompt(cur, promptText);
+    };
+
+    // 策略 1：合成 ClipboardEvent('paste')（对新版 Gemini / Quill / ProseMirror 最稳，且不触发 @ 联想菜单）
+    try {
+      ensureCleanFocus(editor);
+      selectAllInEditor(editor, getEditorText(editor).length > 0);
+      if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', promptText);
+        const pasteEv = new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        editor.dispatchEvent(pasteEv);
+        if (await verifyStable()) {
+          return { ok: true, method: 'paste' };
+        }
+      }
+    } catch {
+      // fallback to execCommand
+    }
+
+    // 策略 2：Chromium 原生 execCommand('insertText')（真实经过 beforeinput -> DOM -> input -> 编辑器内部模型）
+    try {
+      editor = findGeminiEditor();
+      if (editor) {
+        ensureCleanFocus(editor);
+        selectAllInEditor(editor, getEditorText(editor).length > 0);
+        document.execCommand('insertText', false, promptText);
+        if (await verifyStable()) {
+          return { ok: true, method: 'execCommand' };
+        }
+      }
+    } catch {
+      // fallback to Trusted-Types-safe DOM write
+    }
+
+    // 策略 3：Trusted-Types 安全 DOM 写入 + 完整编辑事件（绝不使用 innerHTML）
+    try {
+      editor = findGeminiEditor();
+      if (editor) {
+        ensureCleanFocus(editor);
+        replaceEditorParagraphsSafe(editor, promptText);
+        if (await verifyStable()) {
+          return { ok: true, method: 'dom' };
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return { ok: false, method: 'failed' };
   }
 
   function htmlNodeToMarkdown(node) {
@@ -528,13 +925,27 @@
     const stopSelectors = [
       'button[aria-label*="停止"]',
       'button[aria-label*="Stop"]',
+      'button[mattooltip*="停止"]',
+      'button[mattooltip*="Stop"]',
+      'button[data-test-id*="stop"]',
+      'button[data-testid*="stop"]',
       'button.stop-button',
       'mat-icon[fonticon="stop"]',
+      'mat-icon[fonticon="stop_circle"]',
+      'mat-icon[data-mat-icon-name="stop"]',
       '.stop-icon',
     ];
     for (const sel of stopSelectors) {
       const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) {
+      if (isElementVisible(el)) {
+        return true;
+      }
+    }
+    const symIcons = document.querySelectorAll(
+      'span.google-symbols, span.material-symbols-outlined, span.material-icons',
+    );
+    for (const el of symIcons) {
+      if (/^stop(_circle)?$/i.test((el.textContent || '').trim()) && isElementVisible(el)) {
         return true;
       }
     }
@@ -634,31 +1045,45 @@
 
   async function submitGeminiWithNetworkRetry(promptText, baseline) {
     const maxRounds = 4;
+    let anyFillSucceeded = false;
+
     for (let round = 1; round <= maxRounds; round += 1) {
       if (hasGeminiSubmissionStarted(baseline)) {
-        return true;
+        return { submitted: true, filled: true };
       }
 
-      // 若页面水合过程中把输入框冲清空了，自动重新填入
-      if (!editorStillHasText()) {
+      dismissOpenOverlayMenus();
+
+      // 若页面水合或框架状态重置把输入框冲清空了，自动用三级策略重新填入并校验
+      if (!editorStillHasText(promptText)) {
         setStatus(
           round === 1
             ? '✍️ 正在填入日报素材...'
-            : `⏳ 页面刚加载完毕，第 ${round}/${maxRounds} 次重新填入并提交...`,
+            : `⏳ 输入框尚未保留内容，第 ${round}/${maxRounds} 次重新填入并提交...`,
         );
-        const filled = fillPromptIntoEditor(promptText);
-        if (!filled) {
-          await sleep(1200);
+        const fillRes = await fillPromptIntoEditorAsync(promptText);
+        if (!fillRes.ok) {
+          await sleep(1000);
           continue;
         }
-        await sleep(450);
+        anyFillSucceeded = true;
+        await sleep(350);
+      } else {
+        anyFillSucceeded = true;
       }
 
-      const sendBtn = await waitForGeminiSendButtonReady(round === 1 ? 7000 : 5000);
-      if (sendBtn) {
+      // 再次确认文本真实在框内，严禁在空框状态下点击任何按钮
+      if (!editorStillHasText(promptText)) {
+        await sleep(600);
+        continue;
+      }
+
+      const sendBtn = await waitForGeminiSendButtonReady(round === 1 ? 6500 : 4500);
+      if (sendBtn && editorStillHasText(promptText)) {
+        dismissOpenOverlayMenus();
         sendBtn.click();
-      } else {
-        triggerEnterOnEditor();
+      } else if (editorStillHasText(promptText)) {
+        triggerEnterOnEditor(promptText);
       }
 
       // 观察最多 4.8 秒，等待真实发送信号（停止按钮 / 用户气泡 / 新回复 / 会话 URL 变更）
@@ -667,21 +1092,28 @@
       while (Date.now() < confirmDeadline) {
         await sleep(350);
         if (hasGeminiSubmissionStarted(baseline)) {
-          return true;
+          return { submitted: true, filled: true };
         }
-        // 点击按钮 1.2 秒后文本仍原封不动留在输入框里，补一次 Enter
-        if (!triedEnterFallback && Date.now() > confirmDeadline - 3600 && editorStillHasText()) {
+        // 点击按钮 1.2 秒后文本仍原封不动留在输入框里，补一次 Enter（先关掉可能弹出的 @ 列表）
+        if (
+          !triedEnterFallback &&
+          Date.now() > confirmDeadline - 3600 &&
+          editorStillHasText(promptText)
+        ) {
           triedEnterFallback = true;
-          triggerEnterOnEditor();
+          triggerEnterOnEditor(promptText);
         }
       }
 
       if (round < maxRounds) {
-        setStatus(`⏳ 网络较慢未确认发出，正在进行第 ${round + 1}/${maxRounds} 次自动重试...`);
-        await sleep(1200);
+        setStatus(`⏳ 暂未确认发出，正在进行第 ${round + 1}/${maxRounds} 次自动重试...`);
+        await sleep(1000);
       }
     }
-    return hasGeminiSubmissionStarted(baseline);
+    return {
+      submitted: hasGeminiSubmissionStarted(baseline),
+      filled: anyFillSucceeded || editorStillHasText(promptText),
+    };
   }
 
   async function executePendingPrompt(pending, alreadyConsumed = false) {
@@ -697,7 +1129,9 @@
         return;
       }
 
-      // 直接在当前已打开的同一个标签页与对话中继续发送（不再新开页或强制跳回新会话）
+      dismissOpenOverlayMenus();
+
+      // 直接在当前已打开的同一个标签页与对话中继续发送
       const initUserNodes = getGeminiUserQueryNodes();
       const initRespNodes = getGeminiResponseNodes();
       const baseline = {
@@ -709,8 +1143,8 @@
         pathname: window.location.pathname,
       };
 
-      const ok = fillPromptIntoEditor(pending.prompt);
-      if (!ok) {
+      const fillRes = await fillPromptIntoEditorAsync(pending.prompt);
+      if (!fillRes.ok && !findGeminiEditor()) {
         setStatus('检测到待投递素材，但未找到 Gemini 输入框，请进入聊天页面后点「拉取并填入日报素材」。');
         return;
       }
@@ -740,33 +1174,44 @@
         });
       }
 
+      const taskMeta = {
+        taskKind: pending.taskKind || '',
+        requestId: pending.requestId || '',
+      };
+
       if (pending.autoSubmit) {
-        await sleep(500);
-        const submitted = await submitGeminiWithNetworkRetry(pending.prompt, baseline);
-        const taskMeta = {
-          taskKind: pending.taskKind || '',
-          requestId: pending.requestId || '',
-        };
-        if (submitted) {
+        await sleep(350);
+        const result = await submitGeminiWithNetworkRetry(pending.prompt, baseline);
+        if (result.submitted) {
           if (pending.autoReturn) {
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           } else {
             setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 素材，完成后点击下方按钮回传。`);
           }
+        } else if (!result.filled) {
+          if (pending.autoReturn) {
+            startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
+          }
+          setStatus(
+            '⚠️ 未能自动写入新版 Gemini 输入框，素材已复制在剪贴板中，请直接在输入框按 Ctrl+V 粘贴并发送（发送后将自动回传）！',
+          );
         } else {
-          // 极端弱网未能自动确认发出时，确保素材保留在输入框并继续监听，方便用户手动补点发送后仍自动回传
-          if (!editorStillHasText()) {
-            fillPromptIntoEditor(pending.prompt);
+          if (!editorStillHasText(pending.prompt)) {
+            await fillPromptIntoEditorAsync(pending.prompt);
           }
           if (pending.autoReturn) {
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           }
           setStatus(
-            `⚠️ 网络较慢导致自动提交未确认成功，日报素材已保留在输入框中；网络恢复后手动点发送即可自动回传！`,
+            '⚠️ 自动点击发送未确认成功，日报素材已保留在输入框中；请手动点发送，完成后将自动回传！',
           );
         }
-      } else {
+      } else if (fillRes.ok) {
         setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+      } else {
+        setStatus(
+          '⚠️ 未能自动写入新版 Gemini 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴。',
+        );
       }
     } finally {
       isExecutingPrompt = false;
