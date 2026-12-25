@@ -4,6 +4,7 @@
 
   let lastConsumedPromptId = '';
   let lastKnownDateLabel = '';
+  let lastSubmittedPromptText = '';
   let activeAutoReturnTimer = null;
   let collapsed = false;
 
@@ -158,40 +159,127 @@
     return rect.width > 0 && rect.height > 0;
   }
 
-  function queryAllCandidatesDeep(selectors) {
+  function queryAllCandidatesDeep(selectors, root = document) {
     const seen = new Set();
+    const visitedRoots = new Set();
     const results = [];
 
-    const collect = (root) => {
+    const walk = (scope) => {
+      if (!scope || visitedRoots.has(scope)) return;
+      visitedRoots.add(scope);
+
       for (const sel of selectors) {
         let nodes = [];
         try {
-          nodes = Array.from(root.querySelectorAll(sel));
+          nodes = Array.from(scope.querySelectorAll(sel));
         } catch {
           continue;
         }
         for (const el of nodes) {
+          if (el.id === 'showworker-gemini-bridge-root' || el.closest?.('#showworker-gemini-bridge-root')) {
+            continue;
+          }
           if (!seen.has(el)) {
             seen.add(el);
             results.push(el);
           }
         }
       }
+
+      const startNode = scope === document ? document.documentElement : scope;
+      if (!startNode) return;
+      const walker = document.createTreeWalker(startNode, NodeFilter.SHOW_ELEMENT);
+      let cur = walker.currentNode;
+      while (cur) {
+        if (cur.id !== 'showworker-gemini-bridge-root' && cur.shadowRoot) {
+          walk(cur.shadowRoot);
+        }
+        cur = walker.nextNode();
+      }
     };
 
-    collect(document);
-    if (results.length > 0) return results;
-
-    // 兜底：若页面使用 Web Component open shadowRoot 包裹输入框，跳过本扩展自身根节点
-    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
-    let cur = walker.currentNode;
-    while (cur) {
-      if (cur.id !== 'showworker-gemini-bridge-root' && cur.shadowRoot) {
-        collect(cur.shadowRoot);
-      }
-      cur = walker.nextNode();
-    }
+    walk(root);
     return results;
+  }
+
+  function getParentAcrossShadow(el) {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    const root = el.getRootNode?.();
+    if (root && root.host) return root.host;
+    return null;
+  }
+
+  function closestAcrossShadow(el, selector) {
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      if (cur.nodeType === Node.ELEMENT_NODE) {
+        try {
+          if (cur.matches(selector)) return cur;
+        } catch {
+          return null;
+        }
+      }
+      cur = getParentAcrossShadow(cur);
+    }
+    return null;
+  }
+
+  function containsAcrossShadow(container, target) {
+    if (!container || !target) return false;
+    let cur = target;
+    while (cur) {
+      if (cur === container) return true;
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  const THOUGHT_NOISE_SELECTOR =
+    'model-thoughts, thought-block, thinking-process, [data-test-id*="thought"], [data-testid*="thought"], [class*="thought"], [class*="reasoning"], details, .code-block-decoration, .response-footer, message-actions';
+
+  const EXCLUDED_RESPONSE_CONTAINER_SELECTOR =
+    `#showworker-gemini-bridge-root, nav, aside, header, footer, form, rich-textarea, input-container, .input-area-container, [contenteditable="true"], [contenteditable="plaintext-only"], [role="menu"], [role="listbox"], [role="dialog"], .cdk-overlay-container, user-query, user-query-content, [data-test-id="user-query"], [data-testid="user-query"], [data-message-author-role="user"], .user-query-container, .query-text, ${THOUGHT_NOISE_SELECTOR}`;
+
+  function isThoughtOrNoiseElement(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    try {
+      return el.matches(THOUGHT_NOISE_SELECTOR);
+    } catch {
+      return false;
+    }
+  }
+
+  function isExcludedResponseNode(el, editor = null) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (!isElementVisible(el)) return true;
+    if (closestAcrossShadow(el, EXCLUDED_RESPONSE_CONTAINER_SELECTOR)) return true;
+    const activeEditor = editor || findGeminiEditor();
+    if (activeEditor && containsAcrossShadow(el, activeEditor)) return true;
+    return false;
+  }
+
+  function isLikelyUserPromptEcho(text, sentPrompt) {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    if (/<\s*(?:work_log_archive|daily_reports_archive)\b/i.test(raw)) {
+      return true;
+    }
+    const target = String(sentPrompt || '').trim();
+    if (!target) return false;
+    const textNoWs = raw.replace(/\s+/g, '');
+    const sentNoWs = target.replace(/\s+/g, '');
+    if (!textNoWs || !sentNoWs) return false;
+
+    const probeLen = Math.min(36, sentNoWs.length);
+    const probe = sentNoWs.slice(0, probeLen);
+    if (probeLen < 12) {
+      return textNoWs === sentNoWs;
+    }
+    if (!textNoWs.startsWith(probe)) {
+      return false;
+    }
+    return textNoWs.length >= sentNoWs.length * 0.5 && textNoWs.length <= sentNoWs.length * 1.35 + 40;
   }
 
   function getEditorText(editor) {
@@ -588,12 +676,13 @@
     if (userNodes.length > baseline.userCount || (curLastUser && curLastUser !== baseline.lastUserNode)) {
       return true;
     }
-    const nodes = getGeminiResponseNodes();
+    const promptText = baseline.promptText || lastSubmittedPromptText;
+    const nodes = getGeminiResponseNodes(promptText);
     const curLastResp = nodes.length > 0 ? nodes[nodes.length - 1] : null;
     if (nodes.length > baseline.responseCount || (curLastResp && curLastResp !== baseline.lastResponseNode)) {
       return true;
     }
-    const latest = extractLatestGeminiMarkdown();
+    const latest = extractLatestGeminiMarkdown(promptText);
     if (latest && latest !== baseline.responseText) return true;
     if (
       !/^\/app\/[^/]+/.test(baseline.pathname) &&
@@ -813,6 +902,36 @@
     return { ok: false, method: 'failed' };
   }
 
+  function tableElementToMarkdown(tableEl) {
+    const rows = Array.from(tableEl.querySelectorAll('tr')).filter(
+      (tr) => tr.closest('table') === tableEl,
+    );
+    if (rows.length === 0) return '';
+    const matrix = rows
+      .map((tr) =>
+        Array.from(tr.children)
+          .filter((c) => /^(th|td)$/i.test(c.tagName))
+          .map((cell) =>
+            htmlNodeToMarkdown(cell)
+              .replace(/\r?\n+/g, ' ')
+              .replace(/\|/g, '\\|')
+              .trim(),
+          ),
+      )
+      .filter((r) => r.length > 0);
+    if (matrix.length === 0) return '';
+    const colCount = Math.max(...matrix.map((r) => r.length));
+    const padRow = (r) => {
+      const padded = r.slice();
+      while (padded.length < colCount) padded.push('');
+      return `| ${padded.join(' | ')} |`;
+    };
+    const header = padRow(matrix[0]);
+    const sep = `| ${Array(colCount).fill('---').join(' | ')} |`;
+    const body = matrix.slice(1).map(padRow);
+    return `\n${[header, sep, ...body].join('\n')}\n\n`;
+  }
+
   function htmlNodeToMarkdown(node) {
     if (!node) return '';
     if (node.nodeType === Node.TEXT_NODE) {
@@ -822,13 +941,30 @@
       return '';
     }
     const tag = node.tagName.toLowerCase();
-    if (['button', 'svg', 'style', 'script'].includes(tag)) {
+    if (['button', 'svg', 'style', 'script', 'mat-icon'].includes(tag)) {
       return '';
     }
-    const childrenMd = () =>
-      Array.from(node.childNodes)
-        .map((c) => htmlNodeToMarkdown(c))
-        .join('');
+    if (
+      node.classList?.contains('google-symbols') ||
+      node.classList?.contains('material-symbols-outlined') ||
+      node.classList?.contains('material-icons') ||
+      node.getAttribute?.('role') === 'toolbar' ||
+      isThoughtOrNoiseElement(node)
+    ) {
+      return '';
+    }
+    const childrenMd = () => {
+      const parts = [];
+      if (node.shadowRoot) {
+        for (const c of Array.from(node.shadowRoot.childNodes)) {
+          parts.push(htmlNodeToMarkdown(c));
+        }
+      }
+      for (const c of Array.from(node.childNodes)) {
+        parts.push(htmlNodeToMarkdown(c));
+      }
+      return parts.join('');
+    };
 
     switch (tag) {
       case 'h1':
@@ -839,6 +975,10 @@
         return `\n### ${childrenMd().trim()}\n\n`;
       case 'h4':
         return `\n#### ${childrenMd().trim()}\n\n`;
+      case 'h5':
+        return `\n##### ${childrenMd().trim()}\n\n`;
+      case 'h6':
+        return `\n###### ${childrenMd().trim()}\n\n`;
       case 'p':
         return `${childrenMd().trim()}\n\n`;
       case 'br':
@@ -866,6 +1006,8 @@
         const text = (codeEl ? codeEl.textContent : node.textContent) || '';
         return `\n\`\`\`${lang}\n${text.trimEnd()}\n\`\`\`\n\n`;
       }
+      case 'table':
+        return tableElementToMarkdown(node);
       case 'ul': {
         const items = Array.from(node.children)
           .filter((c) => c.tagName.toLowerCase() === 'li')
@@ -889,36 +1031,308 @@
     }
   }
 
-  function getGeminiResponseNodes() {
-    const selectors = [
+  function unwrapOuterMarkdownFence(md) {
+    const trimmed = String(md || '').trim();
+    const match = trimmed.match(/^```(markdown|md)[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+    if (!match) return trimmed;
+    const inner = match[2];
+    let inInnerFence = false;
+    for (const line of inner.split(/\r?\n/)) {
+      const t = line.trim();
+      if (/^```[a-zA-Z0-9_-]+/.test(t)) {
+        inInnerFence = true;
+      } else if (/^```$/.test(t)) {
+        if (!inInnerFence) return trimmed;
+        inInnerFence = false;
+      }
+    }
+    if (inInnerFence) return trimmed;
+    return inner.trim();
+  }
+
+  function getCleanResponseText(el) {
+    if (!el) return '';
+    return htmlNodeToMarkdown(el).replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function pruneToTighterNodes(nodes, checkRatio = false) {
+    return nodes.filter((node) => {
+      const nodeLen = checkRatio ? getCleanResponseText(node).length : 0;
+      for (const other of nodes) {
+        if (other === node) continue;
+        if (containsAcrossShadow(node, other)) {
+          if (!checkRatio) return false;
+          const otherLen = getCleanResponseText(other).length;
+          if (nodeLen > 0 && otherLen >= nodeLen * 0.8) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+  }
+
+  const FEEDBACK_THUMBS_UP_RE = /好评|赞|good\s*response|thumb_up|thumbs?\s*up/i;
+  const FEEDBACK_THUMBS_DOWN_RE = /差评|踩|bad\s*response|thumb_down|thumbs?\s*down/i;
+  const FEEDBACK_REGEN_RE = /重新生成|重试|regenerate|retry|redo/i;
+  const RESPONSE_COPY_RE = /复制|copy|content_copy/i;
+  const CONVERSATION_ROOT_SELECTOR =
+    'main, [role="main"], infinite-scroller, chat-window, .conversation-container';
+
+  function getActionButtonMeta(btn) {
+    if (!btn) return '';
+    const iconName = getButtonIconName(btn);
+    const label = getButtonVisibleLabel(btn);
+    return `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''} ${btn.getAttribute('title') || ''} ${btn.getAttribute('data-test-id') || ''} ${btn.getAttribute('data-testid') || ''} ${label} ${iconName}`.trim();
+  }
+
+  function isResponseActionButton(btn, includeCopy = true) {
+    if (!btn || !isElementVisible(btn)) return false;
+    if (
+      closestAcrossShadow(
+        btn,
+        '#showworker-gemini-bridge-root, nav, aside, header, footer, [role="menu"], [role="listbox"], [role="dialog"], .cdk-overlay-container, pre, code, .code-block, .code-block-decoration, user-query, [data-message-author-role="user"]',
+      )
+    ) {
+      return false;
+    }
+    const meta = getActionButtonMeta(btn);
+    if (!meta) return false;
+    if (
+      FEEDBACK_THUMBS_UP_RE.test(meta) ||
+      FEEDBACK_THUMBS_DOWN_RE.test(meta) ||
+      FEEDBACK_REGEN_RE.test(meta)
+    ) {
+      return true;
+    }
+    if (includeCopy && RESPONSE_COPY_RE.test(meta)) {
+      let toolbar = getParentAcrossShadow(btn);
+      for (let d = 0; d < 2 && toolbar && toolbar !== document.body; d += 1) {
+        const visibleBtns = Array.from(toolbar.querySelectorAll('button')).filter(isElementVisible);
+        if (visibleBtns.length >= 2) {
+          return true;
+        }
+        toolbar = getParentAcrossShadow(toolbar);
+      }
+    }
+    return false;
+  }
+
+  function hasCompletionActionBar(respNode) {
+    if (!respNode) return false;
+    const editor = findGeminiEditor();
+    let cur = respNode;
+    for (let depth = 0; depth < 6 && cur && cur !== document.body; depth += 1) {
+      if (depth > 0) {
+        if (editor && containsAcrossShadow(cur, editor)) break;
+        if (cur.matches?.(CONVERSATION_ROOT_SELECTOR)) break;
+        const userTurns = cur.querySelectorAll?.(
+          'user-query, [data-message-author-role="user"]',
+        );
+        if (userTurns && userTurns.length >= 2) break;
+        const actionBtns = queryAllCandidatesDeep(['button'], cur).filter((b) =>
+          isResponseActionButton(b, true),
+        );
+        if (actionBtns.length > 0) {
+          return true;
+        }
+      }
+      cur = getParentAcrossShadow(cur);
+    }
+    return false;
+  }
+
+  function pickPrimaryContentInTurn(turnEl, sentPrompt, editor) {
+    const cleanText = getCleanResponseText(turnEl);
+    if (cleanText.length <= 10 || isLikelyUserPromptEcho(cleanText, sentPrompt)) {
+      return null;
+    }
+    const children = [];
+    if (turnEl.shadowRoot) {
+      children.push(...Array.from(turnEl.shadowRoot.children));
+    }
+    children.push(...Array.from(turnEl.children));
+
+    const contentChildren = children.filter((c) => {
+      if (!isElementVisible(c)) return false;
+      const tag = c.tagName.toLowerCase();
+      if (['button', 'svg', 'style', 'script', 'mat-icon'].includes(tag)) return false;
+      if (c.getAttribute?.('role') === 'toolbar') return false;
+      if (isExcludedResponseNode(c, editor)) return false;
+      const cActionBtns = queryAllCandidatesDeep(['button'], c).filter((b) =>
+        isResponseActionButton(b, true),
+      );
+      if (cActionBtns.length > 0 && getCleanResponseText(c).length <= 10) return false;
+      return getCleanResponseText(c).length > 10;
+    });
+
+    if (contentChildren.length === 1) {
+      const only = contentChildren[0];
+      const onlyLen = getCleanResponseText(only).length;
+      if (onlyLen >= cleanText.length * 0.8) {
+        return pickPrimaryContentInTurn(only, sentPrompt, editor) || only;
+      }
+    }
+    return turnEl;
+  }
+
+  function getGeminiResponseNodes(sentPrompt = '') {
+    const editor = findGeminiEditor();
+    const filterValid = (nodes) =>
+      nodes.filter((el) => {
+        if (isExcludedResponseNode(el, editor)) return false;
+        const text = getCleanResponseText(el);
+        if (text.length <= 10) return false;
+        if (isLikelyUserPromptEcho(text, sentPrompt)) return false;
+        return true;
+      });
+
+    // Tier 1：扩展语义选择器（递归穿透 Light DOM 与 open Shadow DOM）
+    const tier1Selectors = [
+      'model-response message-content .markdown-main-panel',
       'model-response message-content .markdown',
+      'model-response .markdown-main-panel',
       'model-response .markdown',
+      'message-content .markdown-main-panel',
       'message-content .markdown',
       '.response-content .markdown',
+      '.markdown-main-panel',
+      'structured-content-container',
+      '[data-message-author-role="model"]',
+      '[data-message-author-role="assistant"]',
+      '[data-test-id*="model-response"]',
+      '[class*="markdown-main-panel"]',
+      '[class*="model-response-text"]',
+      '[class*="response-content"]',
+      '[class*="markdown-body"]',
+      '[class*="markdown-content"]',
+      '.markdown',
       'model-response message-content',
     ];
-    for (const sel of selectors) {
-      const nodes = Array.from(document.querySelectorAll(sel)).filter(
-        (el) => (el.textContent || '').trim().length > 10,
-      );
-      if (nodes.length > 0) {
-        return nodes;
+    const tier1Raw = filterValid(queryAllCandidatesDeep(tier1Selectors));
+    if (tier1Raw.length > 0) {
+      return pruneToTighterNodes(tier1Raw, false);
+    }
+
+    // Tier 2：从回复底部操作栏（好评/差评/重新生成/非代码块复制）向上锚定单轮回复容器
+    const actionButtons = queryAllCandidatesDeep(['button']).filter((b) =>
+      isResponseActionButton(b, true),
+    );
+    const tier2Containers = [];
+    const seenTurn = new Set();
+    for (const btn of actionButtons) {
+      let cur = getParentAcrossShadow(btn);
+      let chosen = null;
+      for (let depth = 0; depth < 6 && cur && cur !== document.body; depth += 1) {
+        if (
+          cur.matches?.(CONVERSATION_ROOT_SELECTOR) ||
+          closestAcrossShadow(cur, 'nav, aside') ||
+          (editor && containsAcrossShadow(cur, editor))
+        ) {
+          break;
+        }
+        const userTurns = cur.querySelectorAll?.(
+          'user-query, [data-message-author-role="user"]',
+        );
+        if (userTurns && userTurns.length >= 2) break;
+        const text = getCleanResponseText(cur);
+        if (text.length > 10 && !isLikelyUserPromptEcho(text, sentPrompt)) {
+          chosen = cur;
+          break;
+        }
+        cur = getParentAcrossShadow(cur);
       }
+      if (chosen && !seenTurn.has(chosen)) {
+        seenTurn.add(chosen);
+        const primary = pickPrimaryContentInTurn(chosen, sentPrompt, editor);
+        if (primary) {
+          tier2Containers.push(primary);
+        }
+      }
+    }
+    if (tier2Containers.length > 0) {
+      return pruneToTighterNodes(tier2Containers, true);
+    }
+
+    // Tier 3：主会话区 Markdown 结构兜底（适配无语义类名且尚未出现底部操作栏的流式输出）
+    const roots = queryAllCandidatesDeep([CONVERSATION_ROOT_SELECTOR]);
+    const searchRoots = roots.length > 0 ? roots : [document.body];
+    const seenT3 = new Set();
+    const tier3Candidates = [];
+    const isStructureContainer = (el) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+      const tag = el.tagName.toLowerCase();
+      if (
+        ['html', 'body', 'main', 'ul', 'ol', 'li', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'code', 'button', 'span'].includes(
+          tag,
+        )
+      ) {
+        return false;
+      }
+      if (el.matches?.(CONVERSATION_ROOT_SELECTOR)) return false;
+      return true;
+    };
+    const hasMarkdownStructure = (el) => {
+      const structNodes = queryAllCandidatesDeep(['h1', 'h2', 'h3', 'ul', 'ol'], el).filter(
+        (n) => !isExcludedResponseNode(n, editor),
+      );
+      if (structNodes.length > 0) return true;
+      const pNodes = queryAllCandidatesDeep(['p'], el).filter(
+        (n) => !isExcludedResponseNode(n, editor) && (n.textContent || '').trim().length > 0,
+      );
+      return pNodes.length >= 2;
+    };
+
+    for (const root of searchRoots) {
+      const allEls = queryAllCandidatesDeep(['*'], root);
+      for (const el of allEls) {
+        if (seenT3.has(el)) continue;
+        if (!isStructureContainer(el)) continue;
+        if (isExcludedResponseNode(el, editor)) continue;
+        if (
+          queryAllCandidatesDeep(
+            [
+              'nav',
+              'aside',
+              'user-query',
+              'user-query-content',
+              '[data-test-id="user-query"]',
+              '[data-testid="user-query"]',
+              '[data-message-author-role="user"]',
+              '.user-query-container',
+              '.query-text',
+            ],
+            el,
+          ).length > 0
+        ) {
+          continue;
+        }
+        if (!hasMarkdownStructure(el)) continue;
+        const text = getCleanResponseText(el);
+        if (text.length <= 10 || isLikelyUserPromptEcho(text, sentPrompt)) continue;
+        seenT3.add(el);
+        tier3Candidates.push(el);
+      }
+    }
+    if (tier3Candidates.length > 0) {
+      return pruneToTighterNodes(tier3Candidates, true);
     }
     return [];
   }
 
-  function extractLatestGeminiMarkdown() {
-    const nodes = getGeminiResponseNodes();
+  function extractLatestGeminiMarkdown(sentPrompt = lastSubmittedPromptText) {
+    const nodes = getGeminiResponseNodes(sentPrompt);
     if (nodes.length === 0) return '';
     const latest = nodes[nodes.length - 1];
-    const md = htmlNodeToMarkdown(latest)
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    const md = unwrapOuterMarkdownFence(
+      htmlNodeToMarkdown(latest)
+        .replace(/\n{3,}/g, '\n\n')
+        .trim(),
+    );
     if (md.length > 10) {
       return md;
     }
-    return (latest.innerText || '').trim();
+    return unwrapOuterMarkdownFence((latest.innerText || '').trim());
   }
 
   function isGeminiGenerating() {
@@ -935,18 +1349,38 @@
       'mat-icon[data-mat-icon-name="stop"]',
       '.stop-icon',
     ];
-    for (const sel of stopSelectors) {
-      const el = document.querySelector(sel);
-      if (isElementVisible(el)) {
+    for (const el of queryAllCandidatesDeep(stopSelectors)) {
+      if (isElementVisible(el) && !closestAcrossShadow(el, THOUGHT_NOISE_SELECTOR)) {
         return true;
       }
     }
-    const symIcons = document.querySelectorAll(
-      'span.google-symbols, span.material-symbols-outlined, span.material-icons',
-    );
+    const symIcons = queryAllCandidatesDeep([
+      'span.google-symbols',
+      'span.material-symbols-outlined',
+      'span.material-icons',
+    ]);
     for (const el of symIcons) {
-      if (/^stop(_circle)?$/i.test((el.textContent || '').trim()) && isElementVisible(el)) {
+      if (
+        /^stop(_circle)?$/i.test((el.textContent || '').trim()) &&
+        isElementVisible(el) &&
+        !closestAcrossShadow(el, THOUGHT_NOISE_SELECTOR)
+      ) {
         return true;
+      }
+    }
+    const busyRoots = queryAllCandidatesDeep([CONVERSATION_ROOT_SELECTOR]);
+    for (const root of busyRoots) {
+      if (root.getAttribute?.('aria-busy') === 'true' && isElementVisible(root)) {
+        return true;
+      }
+      const busyEls = queryAllCandidatesDeep(['[aria-busy="true"]'], root);
+      for (const el of busyEls) {
+        if (
+          isElementVisible(el) &&
+          !closestAcrossShadow(el, `nav, aside, ${THOUGHT_NOISE_SELECTOR}`)
+        ) {
+          return true;
+        }
       }
     }
     return false;
@@ -975,28 +1409,35 @@
     let stableTicks = 0;
     const isInline = taskMeta.taskKind === 'inline_ai';
     const minLen = isInline ? 2 : 25;
+    const sentPrompt = baseline.promptText || lastSubmittedPromptText;
 
     setStatus('⏳ 已自动发送，正在等待 Gemini 生成完毕后自动回传 ShowWorker...');
 
     activeAutoReturnTimer = setInterval(async () => {
-      if (Date.now() - startedAt > 150000) {
+      if (Date.now() - startedAt > 300000) {
         stopAutoReturnWatcher();
         setStatus('等待超时，若已生成完成请手动点击下方「回传最新日报到 ShowWorker」。');
         return;
       }
 
-      const nodes = getGeminiResponseNodes();
+      const nodes = getGeminiResponseNodes(sentPrompt);
       const curLastResp = nodes.length > 0 ? nodes[nodes.length - 1] : null;
-      const latest = extractLatestGeminiMarkdown();
+      const latest = extractLatestGeminiMarkdown(sentPrompt);
       const changed =
         (curLastResp && curLastResp !== baseline.lastResponseNode) ||
         nodes.length > baseline.responseCount ||
         (latest && latest !== baseline.responseText);
       if (!changed) {
+        if (isGeminiGenerating()) {
+          setStatus('🤔 Gemini 正在深度思考/准备回复，完成后将自动回传 ShowWorker...');
+        }
         return;
       }
 
-      if (!isGeminiGenerating() && isModelRefusalText(latest)) {
+      const generating = isGeminiGenerating();
+      const turnCompleted = hasCompletionActionBar(curLastResp);
+
+      if (!generating && isModelRefusalText(latest)) {
         stopAutoReturnWatcher();
         setStatus(
           '⚠️ Gemini 触发了安全拒答：请回 ShowWorker 取消勾选涉及代理/脚本/敏感词的个人会话后重试，或改选「网页端 ChatGPT 一键托管」。',
@@ -1008,7 +1449,7 @@
         return;
       }
 
-      if (isGeminiGenerating()) {
+      if (generating && !turnCompleted) {
         lastObservedText = latest;
         stableTicks = 0;
         setStatus(`✍️ Gemini 正在生成（已输出 ${latest.length} 字）...`);
@@ -1022,10 +1463,10 @@
         stableTicks = 0;
       }
 
-      if (stableTicks >= 3) {
+      if (stableTicks >= (turnCompleted ? 2 : 3)) {
         stopAutoReturnWatcher();
         setStatus('🚀 生成完毕，正在自动回传到 ShowWorker...');
-        const pushRes = await chrome.runtime.sendMessage({
+        const payload = {
           type: 'BRIDGE_PUSH_REPORT',
           markdown: latest,
           dateLabel: dateLabel || lastKnownDateLabel,
@@ -1033,7 +1474,12 @@
           autoSave: !isInline,
           taskKind: taskMeta.taskKind || '',
           requestId: taskMeta.requestId || '',
-        });
+        };
+        let pushRes = await chrome.runtime.sendMessage(payload);
+        if (!pushRes?.ok) {
+          await sleep(1500);
+          pushRes = await chrome.runtime.sendMessage(payload);
+        }
         if (pushRes?.ok) {
           setStatus(`✅ 日报（约 ${latest.length} 字）已自动回传并保存至 ShowWorker！`);
         } else {
@@ -1132,14 +1578,16 @@
       dismissOpenOverlayMenus();
 
       // 直接在当前已打开的同一个标签页与对话中继续发送
+      lastSubmittedPromptText = pending.prompt;
       const initUserNodes = getGeminiUserQueryNodes();
-      const initRespNodes = getGeminiResponseNodes();
+      const initRespNodes = getGeminiResponseNodes(pending.prompt);
       const baseline = {
         userCount: initUserNodes.length,
         lastUserNode: initUserNodes.length > 0 ? initUserNodes[initUserNodes.length - 1] : null,
         responseCount: initRespNodes.length,
         lastResponseNode: initRespNodes.length > 0 ? initRespNodes[initRespNodes.length - 1] : null,
-        responseText: extractLatestGeminiMarkdown(),
+        responseText: extractLatestGeminiMarkdown(pending.prompt),
+        promptText: pending.prompt,
         pathname: window.location.pathname,
       };
 
@@ -1297,7 +1745,7 @@
   });
 
   sendBackBtn.addEventListener('click', async () => {
-    const md = extractLatestGeminiMarkdown();
+    const md = extractLatestGeminiMarkdown(lastSubmittedPromptText);
     if (!md) {
       setStatus('未检测到 Gemini 回复内容，请等待日报生成完成后再点击回传。');
       return;
@@ -1308,6 +1756,7 @@
       markdown: md,
       dateLabel: lastKnownDateLabel,
       sourceUrl: window.location.href,
+      autoSave: true,
     });
     if (res?.ok) {
       setStatus(`✅ 已回传到 ShowWorker（约 ${md.length} 字），切回应用即可保存打开！`);
