@@ -23,6 +23,7 @@ import type {
   UpdateStatus,
   ViewMode,
   Workspace,
+  WorkspaceFsChangeBatch,
 } from '@/core/models';
 import { isTauriRuntime, storageAdapter } from '@/services/platform';
 import {
@@ -96,6 +97,15 @@ function makeDocId(uri: string): string {
   return `doc_${Math.abs(hash).toString(36)}`;
 }
 
+function sameUri(a: string, b: string, platform: PlatformKind): boolean {
+  const normA = a.replace(/\\/g, '/');
+  const normB = b.replace(/\\/g, '/');
+  if (platform === 'windows') {
+    return normA.toLowerCase() === normB.toLowerCase();
+  }
+  return normA === normB;
+}
+
 let snapshotTimer: ReturnType<typeof setTimeout> | null = null;
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -133,7 +143,11 @@ export interface EditorState {
   openWorkspace: () => Promise<void>;
   openExternalFile: (filePath: string) => Promise<void>;
   refreshTree: () => Promise<void>;
-  openDocument: (uri: string, targetLine?: number) => Promise<void>;
+  openDocument: (
+    uri: string,
+    targetLine?: number,
+    options?: { forceReload?: boolean },
+  ) => Promise<void>;
   closeTab: (uri: string) => Promise<void>;
   closeOtherTabs: (keepUri: string) => Promise<void>;
   openInSplitView: (uri?: string) => Promise<void>;
@@ -163,6 +177,7 @@ export interface EditorState {
   applyRecoverySnapshot: () => void;
   dismissRecoverySnapshot: () => void;
   resolveExternalConflict: (action: 'reload' | 'keep') => Promise<void>;
+  handleWorkspaceFsChange: (batch: WorkspaceFsChangeBatch) => Promise<void>;
   notify: (message: string) => void;
   checkForUpdates: (options?: { silent?: boolean }) => Promise<void>;
   installAvailableUpdate: () => Promise<void>;
@@ -313,14 +328,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set({ tree });
   },
 
-  async openDocument(uri: string, targetLine?: number) {
+  async openDocument(
+    uri: string,
+    targetLine?: number,
+    options?: { forceReload?: boolean },
+  ) {
+    const forceReload = options?.forceReload ?? false;
     const prev = get().session;
     if (prev && prev.isDirty && prev.uri !== uri && get().settings.autoSaveEnabled) {
       await get().saveDocument(false);
     }
 
-    // 若已在内存标签页池中打开且未触发磁盘冲突，直接零延迟秒切会话
-    const existingTab = get().openTabs.find((t) => t.uri === uri);
+    // 若已在内存标签页池中打开且未强制重载，直接零延迟秒切会话
+    const existingTab = !forceReload
+      ? get().openTabs.find((t) => t.uri === uri)
+      : undefined;
     if (existingTab) {
       const { body } = extractFrontmatter(existingTab.currentContent);
       const nextMachine: LocalMachineState = {
@@ -343,7 +365,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     try {
       const payload = await storageAdapter.readDoc(uri);
       const { frontmatterRaw, body } = extractFrontmatter(payload.content);
-      const viewMode: ViewMode = payload.isLargeFile ? 'source' : 'wysiwyg';
+      const existingPrev = get().openTabs.find((t) => t.uri === uri || t.uri === payload.uri);
+      const viewMode: ViewMode = payload.isLargeFile
+        ? 'source'
+        : existingPrev?.viewMode ?? 'wysiwyg';
 
       const session: DocumentSession = {
         docId: makeDocId(payload.uri),
@@ -372,17 +397,28 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
       const snapshot = getRecoverySnapshot(payload.uri);
       const pendingRecovery =
+        !forceReload &&
         snapshot &&
         snapshot.baseDiskHash === payload.diskHash &&
         snapshot.draftContent !== payload.content
           ? snapshot
           : null;
 
-      const nextTabs = [...get().openTabs.filter((t) => t.uri !== session.uri), session];
+      const replacedTabs = get().openTabs.some(
+        (t) => sameUri(t.uri, session.uri, get().platform),
+      )
+        ? get().openTabs.map((t) =>
+            sameUri(t.uri, session.uri, get().platform) ? session : t,
+          )
+        : [...get().openTabs, session];
+      const nextSplit =
+        get().splitSession && sameUri(get().splitSession!.uri, session.uri, get().platform)
+          ? session
+          : get().splitSession;
       const nextMachine: LocalMachineState = {
         ...get().machineState,
         activeDocUri: payload.uri,
-        openDocUris: nextTabs.map((t) => t.uri),
+        openDocUris: replacedTabs.map((t) => t.uri),
         recentItems: [
           {
             uri: payload.uri,
@@ -397,8 +433,9 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       localStorage.setItem(MACHINE_KEY, JSON.stringify(nextMachine));
 
       set({
-        openTabs: nextTabs,
+        openTabs: replacedTabs,
         session,
+        splitSession: nextSplit,
         outline: extractOutline(body),
         richBlocks: extractRichBlocks(body),
         machineState: nextMachine,
@@ -987,18 +1024,133 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (!session) return;
     if (action === 'reload') {
       clearRecoverySnapshot(session.uri);
-      await get().openDocument(session.uri);
+      await get().openDocument(session.uri, undefined, { forceReload: true });
       get().notify('已重新加载磁盘最新版本');
     } else {
-      const payload = await storageAdapter.readDoc(session.uri);
-      set({
-        session: {
+      let nextDiskHash: string | undefined;
+      try {
+        const payload = await storageAdapter.readDoc(session.uri);
+        nextDiskHash = payload.diskHash;
+      } catch {
+        // 文件已在磁盘中被删除时，清空 expectedHash 允许重新创建写回磁盘
+        nextDiskHash = undefined;
+      }
+      set((state) => {
+        const updated: DocumentSession = {
           ...session,
-          diskHash: payload.diskHash,
+          diskHash: nextDiskHash ?? '',
           syncConflict: 'none',
-        },
+        };
+        return {
+          session: updated,
+          openTabs: state.openTabs.map((t) => (t.uri === updated.uri ? updated : t)),
+          splitSession:
+            state.splitSession?.uri === updated.uri ? updated : state.splitSession,
+        };
       });
       await get().saveDocument(true);
+    }
+  },
+
+  async handleWorkspaceFsChange(batch: WorkspaceFsChangeBatch) {
+    const { workspace, platform } = get();
+    if (!workspace || !sameUri(batch.workspaceRoot, workspace.rootUri, platform)) {
+      return;
+    }
+
+    if (batch.treeChanged) {
+      await get().refreshTree();
+    }
+
+    const tabsSnapshot = get().openTabs;
+    for (const tab of tabsSnapshot) {
+      const removed = batch.removedUris.some((u) => sameUri(u, tab.uri, platform));
+      if (removed) {
+        set((state) => {
+          const patchTab = (item: DocumentSession) =>
+            sameUri(item.uri, tab.uri, platform)
+              ? { ...item, syncConflict: 'external_deleted' as const }
+              : item;
+          return {
+            openTabs: state.openTabs.map(patchTab),
+            session: state.session ? patchTab(state.session) : null,
+            splitSession: state.splitSession ? patchTab(state.splitSession) : null,
+          };
+        });
+        if (get().session && sameUri(get().session!.uri, tab.uri, platform)) {
+          get().notify(`检测到「${tab.fileName}」已在磁盘中被删除或移动`);
+        }
+        continue;
+      }
+
+      const modified = batch.modifiedUris.some((u) => sameUri(u, tab.uri, platform));
+      if (!modified) continue;
+
+      try {
+        const payload = await storageAdapter.readDoc(tab.uri);
+        const latestTab = get().openTabs.find((t) => sameUri(t.uri, tab.uri, platform));
+        if (!latestTab) continue;
+        if (payload.diskHash === latestTab.diskHash) continue;
+
+        if (!latestTab.isDirty) {
+          const { frontmatterRaw, body } = extractFrontmatter(payload.content);
+          const refreshed: DocumentSession = {
+            ...latestTab,
+            diskHash: payload.diskHash,
+            savedContent: payload.content,
+            currentContent: payload.content,
+            isDirty: false,
+            syncConflict: 'none',
+            eol: payload.eol,
+            encoding: payload.encoding,
+            frontmatterRaw,
+            stats: computeDocumentStats(body),
+            lastSavedAt: Date.now(),
+            isLargeFile: payload.isLargeFile,
+          };
+          const isActive =
+            get().session !== null && sameUri(get().session!.uri, latestTab.uri, platform);
+          set((state) => ({
+            openTabs: state.openTabs.map((t) =>
+              sameUri(t.uri, refreshed.uri, platform) ? refreshed : t,
+            ),
+            session:
+              state.session && sameUri(state.session.uri, refreshed.uri, platform)
+                ? refreshed
+                : state.session,
+            splitSession:
+              state.splitSession && sameUri(state.splitSession.uri, refreshed.uri, platform)
+                ? refreshed
+                : state.splitSession,
+            ...(isActive
+              ? {
+                  outline: extractOutline(body),
+                  richBlocks: extractRichBlocks(body),
+                }
+              : {}),
+          }));
+          if (isActive) {
+            get().notify(`已自动同步磁盘更新：${refreshed.fileName}`);
+          }
+        } else {
+          set((state) => {
+            const markConflict = (item: DocumentSession) =>
+              sameUri(item.uri, latestTab.uri, platform)
+                ? { ...item, syncConflict: 'external_modified' as const }
+                : item;
+            return {
+              openTabs: state.openTabs.map(markConflict),
+              session: state.session ? markConflict(state.session) : null,
+              splitSession: state.splitSession ? markConflict(state.splitSession) : null,
+            };
+          });
+          if (get().session && sameUri(get().session!.uri, latestTab.uri, platform)) {
+            get().notify(`「${latestTab.fileName}」已被外部修改，请在顶部提示条选择处理方式`);
+          }
+        }
+      } catch {
+        // 文件可能在读取瞬间被再次重命名或移除，忽略本轮
+      }
     }
   },
 

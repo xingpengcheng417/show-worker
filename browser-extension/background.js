@@ -1,5 +1,6 @@
 const DEFAULT_PORT = 27182;
 const ALARM_NAME = 'showworker-bridge-keepalive';
+const EXT_VERSION = chrome.runtime.getManifest?.()?.version || '1.3.3';
 
 const activePorts = {
   gemini: new Set(),
@@ -229,7 +230,7 @@ async function pollBridgeAlways() {
     const cCount = Math.max(chatgptTabs.length, activePorts.chatgpt.size);
 
     const res = await bridgeRequest(
-      `/api/bridge/pending-prompt?extReady=1&geminiTabs=${gCount}&chatgptTabs=${cCount}`,
+      `/api/bridge/pending-prompt?extReady=1&extVer=${encodeURIComponent(EXT_VERSION)}&geminiTabs=${gCount}&chatgptTabs=${cCount}`,
       'GET',
     );
     if (!res?.ok) {
@@ -311,6 +312,17 @@ chrome.runtime.onConnect.addListener((port) => {
       ) {
         unacceptedPromptByTarget[target] = null;
       }
+    } else if (msg?.type === 'SW_PROGRESS') {
+      void bridgeRequest('/api/bridge/progress', 'POST', {
+        target: msg.target || target,
+        promptId: msg.promptId || undefined,
+        stage: msg.stage || 'idle',
+        message: msg.message || '',
+        outputChars: typeof msg.outputChars === 'number' ? msg.outputChars : undefined,
+        matchedTier: msg.matchedTier || undefined,
+        extensionVersion: msg.extensionVersion || EXT_VERSION,
+        diagnosticSummary: msg.diagnosticSummary || undefined,
+      }).catch(() => {});
     }
   });
 
@@ -345,8 +357,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         case 'BRIDGE_GET_PENDING_PROMPT': {
-          const src = message.source ? `?source=${encodeURIComponent(message.source)}&extReady=1` : '?extReady=1';
+          const src = message.source
+            ? `?source=${encodeURIComponent(message.source)}&extReady=1&extVer=${encodeURIComponent(EXT_VERSION)}`
+            : `?extReady=1&extVer=${encodeURIComponent(EXT_VERSION)}`;
           const res = await bridgeRequest(`/api/bridge/pending-prompt${src}`, 'GET');
+          sendResponse(res);
+          return;
+        }
+        case 'BRIDGE_REPORT_PROGRESS': {
+          const res = await bridgeRequest('/api/bridge/progress', 'POST', {
+            target: message.target || 'gemini',
+            promptId: message.promptId || undefined,
+            stage: message.stage || 'idle',
+            message: message.message || '',
+            outputChars: typeof message.outputChars === 'number' ? message.outputChars : undefined,
+            matchedTier: message.matchedTier || undefined,
+            extensionVersion: message.extensionVersion || EXT_VERSION,
+            diagnosticSummary: message.diagnosticSummary || undefined,
+          });
           sendResponse(res);
           return;
         }

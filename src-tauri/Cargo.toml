@@ -31,5 +31,6 @@ chrono = { version = "0.4", features = ["clock"] }
 regex = "1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+notify = "6"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "json"] }

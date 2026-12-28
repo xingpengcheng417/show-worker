@@ -561,3 +561,26 @@ body,
     opacity: 1 !important;
   }
 }
+
+/* 文档内查找替换高亮样式（WYSIWYG 与源码编辑器共用） */
+.sw-find-match {
+  background-color: rgba(250, 204, 21, 0.35);
+  border-radius: 2px;
+  color: inherit;
+}
+
+.sw-find-match-active {
+  background-color: rgba(249, 115, 22, 0.55);
+  outline: 1.5px solid rgba(234, 88, 12, 0.85);
+  border-radius: 2px;
+  color: inherit;
+}
+
+[data-theme='night-slate'] .sw-find-match {
+  background-color: rgba(234, 179, 8, 0.32);
+}
+
+[data-theme='night-slate'] .sw-find-match-active {
+  background-color: rgba(249, 115, 22, 0.58);
+  outline: 1.5px solid rgba(251, 146, 60, 0.95);
+}

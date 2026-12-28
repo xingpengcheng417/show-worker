@@ -6,6 +6,10 @@
   let lastKnownDateLabel = '';
   let activeAutoReturnTimer = null;
   let collapsed = false;
+  let lastProgressSig = '';
+  let lastProgressAt = 0;
+  const EXT_VERSION =
+    (typeof chrome !== 'undefined' && chrome.runtime?.getManifest?.()?.version) || '1.3.3';
 
   document.getElementById('showworker-gpt-bridge-root')?.remove();
   const host = document.createElement('div');
@@ -110,6 +114,7 @@
         <div class="title">
           <span class="badge">G</span>
           <span>ShowWorker · ChatGPT 日报助手</span>
+          <span style="font-size:10px;color:#64748b;font-weight:500;">v${EXT_VERSION}</span>
         </div>
         <button id="swToggle" class="toggle" type="button">收起</button>
       </div>
@@ -447,20 +452,95 @@
     );
   }
 
+  function collectSanitizedDomDiagnostic(extra = {}) {
+    try {
+      const editor = findChatGptEditor();
+      const rawPath = window.location.pathname || '/';
+      const pathnameShape = rawPath.replace(/^\/c\/[^/]+/, '/c/<id>');
+      const assistantNodes = getChatGptAssistantNodes();
+      const userNodes = getChatGptUserNodes();
+      const payload = {
+        extVersion: EXT_VERSION,
+        host: window.location.host || 'chatgpt.com',
+        pathnameShape,
+        readyState: document.readyState,
+        hasEditor: Boolean(editor),
+        editorTag: editor ? editor.tagName.toLowerCase() : null,
+        hasSendBtn: Boolean(findChatGptSendButton()),
+        isGenerating: isChatGptGenerating(),
+        assistantNodeCount: assistantNodes.length,
+        userNodeCount: userNodes.length,
+        stage: extra.stage || 'unknown',
+        outputChars: typeof extra.outputChars === 'number' ? extra.outputChars : 0,
+      };
+      return JSON.stringify(payload);
+    } catch (err) {
+      return JSON.stringify({
+        extVersion: EXT_VERSION,
+        error: err?.message || 'diagnostic-failed',
+      });
+    }
+  }
+
+  function reportBridgeProgress(stage, message, extra = {}) {
+    try {
+      const now = Date.now();
+      const sig = `${stage}:${extra.promptId || ''}`;
+      if (sig === lastProgressSig && !extra.force && now - lastProgressAt < 1500) {
+        return;
+      }
+      lastProgressSig = sig;
+      lastProgressAt = now;
+      const msg = {
+        target: 'chatgpt',
+        promptId: extra.promptId || undefined,
+        stage,
+        message: String(message || '').slice(0, 240),
+        outputChars: typeof extra.outputChars === 'number' ? extra.outputChars : undefined,
+        matchedTier: extra.matchedTier || undefined,
+        extensionVersion: EXT_VERSION,
+        diagnosticSummary: extra.diagnosticSummary || undefined,
+      };
+      if (bgPort) {
+        try {
+          bgPort.postMessage({ type: 'SW_PROGRESS', ...msg });
+        } catch {
+          // fallback below
+        }
+      }
+      void chrome.runtime
+        .sendMessage({ type: 'BRIDGE_REPORT_PROGRESS', ...msg })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+
   function startAutoReturnWatcher(dateLabel, baseline, taskMeta = {}) {
     stopAutoReturnWatcher();
     const startedAt = Date.now();
     let lastObservedText = '';
     let stableTicks = 0;
+    let diag25sSent = false;
     const isInline = taskMeta.taskKind === 'inline_ai';
     const minLen = isInline ? 2 : 25;
+    const promptId = taskMeta.promptId || '';
 
     setStatus('⏳ 已自动发送，正在等待 ChatGPT 生成完毕后自动回传 ShowWorker...');
+    reportBridgeProgress('submitted', '已发送至 ChatGPT，等待开始回复...', {
+      promptId,
+      force: true,
+    });
 
     activeAutoReturnTimer = setInterval(async () => {
-      if (Date.now() - startedAt > 150000) {
+      if (Date.now() - startedAt > 300000) {
         stopAutoReturnWatcher();
         setStatus('等待超时，若已生成完成请手动点击下方「回传最新日报到 ShowWorker」。');
+        reportBridgeProgress('timeout', '等待 ChatGPT 回复超时（5 分钟）', {
+          promptId,
+          force: true,
+          diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'timeout' }),
+        });
         return;
       }
 
@@ -472,14 +552,37 @@
         nodes.length > baseline.responseCount ||
         (latest && latest !== baseline.responseText);
       if (!changed) {
+        if (!diag25sSent && Date.now() - startedAt >= 25000) {
+          diag25sSent = true;
+          reportBridgeProgress(
+            isChatGptGenerating() ? 'thinking' : 'submitted',
+            '已等待超过 25 秒尚未检测到新回复，已附带脱敏 DOM 诊断摘要',
+            {
+              promptId,
+              force: true,
+              diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'waiting_25s' }),
+            },
+          );
+        } else if (isChatGptGenerating()) {
+          reportBridgeProgress('thinking', 'ChatGPT 正在思考/准备回复...', { promptId });
+        }
         return;
       }
 
       if (!isChatGptGenerating() && isModelRefusalText(latest)) {
         stopAutoReturnWatcher();
-        setStatus(
-          '⚠️ ChatGPT 触发了安全拒答：请回 ShowWorker 取消勾选涉及代理/脚本/敏感词的个人会话后重试。',
-        );
+        const refusalMsg =
+          '⚠️ ChatGPT 触发了安全拒答：请回 ShowWorker 取消勾选涉及代理/脚本/敏感词的个人会话后重试。';
+        setStatus(refusalMsg);
+        reportBridgeProgress('failed', 'ChatGPT 触发安全拒答', {
+          promptId,
+          force: true,
+          outputChars: latest.length,
+          diagnosticSummary: collectSanitizedDomDiagnostic({
+            stage: 'refusal',
+            outputChars: latest.length,
+          }),
+        });
         return;
       }
 
@@ -491,6 +594,11 @@
         lastObservedText = latest;
         stableTicks = 0;
         setStatus(`✍️ ChatGPT 正在生成（已输出 ${latest.length} 字）...`);
+        reportBridgeProgress('streaming', `ChatGPT 正在生成（已输出 ${latest.length} 字）...`, {
+          promptId,
+          outputChars: latest.length,
+          matchedTier: 'chatgpt_role',
+        });
         return;
       }
 
@@ -504,6 +612,12 @@
       if (stableTicks >= 3) {
         stopAutoReturnWatcher();
         setStatus('🚀 生成完毕，正在自动回传到 ShowWorker...');
+        reportBridgeProgress('pushing', `生成完毕，正在自动回传（${latest.length} 字）...`, {
+          promptId,
+          outputChars: latest.length,
+          matchedTier: 'chatgpt_role',
+          force: true,
+        });
         const pushRes = await chrome.runtime.sendMessage({
           type: 'BRIDGE_PUSH_REPORT',
           markdown: latest,
@@ -515,8 +629,23 @@
         });
         if (pushRes?.ok) {
           setStatus(`✅ 日报（约 ${latest.length} 字）已自动回传并保存至 ShowWorker！`);
+          reportBridgeProgress('completed', `已回传 ${latest.length} 字`, {
+            promptId,
+            outputChars: latest.length,
+            matchedTier: 'chatgpt_role',
+            force: true,
+          });
         } else {
           setStatus(`自动回传失败：${pushRes?.error || '请检查 ShowWorker 连接'}`);
+          reportBridgeProgress('failed', `自动回传失败：${pushRes?.error || '连接异常'}`, {
+            promptId,
+            outputChars: latest.length,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({
+              stage: 'push_failed',
+              outputChars: latest.length,
+            }),
+          });
         }
       }
     }, 900);
@@ -778,7 +907,13 @@
       const taskMeta = {
         taskKind: pending.taskKind || '',
         requestId: pending.requestId || '',
+        promptId: pending.promptId || '',
       };
+
+      reportBridgeProgress('filling', '正在填入 ChatGPT 输入框...', {
+        promptId: taskMeta.promptId,
+        force: true,
+      });
 
       if (pending.autoSubmit) {
         await sleep(350);
@@ -788,6 +923,10 @@
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           } else {
             setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 素材，完成后点击下方按钮回传。`);
+            reportBridgeProgress('submitted', '已自动发送，请完成后手动回传', {
+              promptId: taskMeta.promptId,
+              force: true,
+            });
           }
         } else if (!result.filled) {
           if (pending.autoReturn) {
@@ -796,6 +935,11 @@
           setStatus(
             '⚠️ 未能自动写入 ChatGPT 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴并发送（发送后将自动回传）！',
           );
+          reportBridgeProgress('failed', '未能自动写入 ChatGPT 输入框，请手动粘贴发送', {
+            promptId: taskMeta.promptId,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'fill_failed' }),
+          });
         } else {
           if (!editorStillHasText(pending.prompt)) {
             await fillPromptIntoChatGptAsync(pending.prompt);
@@ -806,11 +950,25 @@
           setStatus(
             '⚠️ 自动点击发送未确认成功，日报素材已保留在输入框中；请手动点发送，完成后将自动回传！',
           );
+          reportBridgeProgress('failed', '自动发送未确认成功，请手动点击发送', {
+            promptId: taskMeta.promptId,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'send_unconfirmed' }),
+          });
         }
       } else if (fillRes.ok) {
         setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+        reportBridgeProgress('submitted', '已填入素材，等待手动发送', {
+          promptId: taskMeta.promptId,
+          force: true,
+        });
       } else {
         setStatus('⚠️ 未能自动写入 ChatGPT 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴。');
+        reportBridgeProgress('failed', '未能自动写入 ChatGPT 输入框', {
+          promptId: taskMeta.promptId,
+          force: true,
+          diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'fill_failed' }),
+        });
       }
     } finally {
       isExecutingPrompt = false;

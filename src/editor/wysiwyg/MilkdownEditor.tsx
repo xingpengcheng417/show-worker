@@ -28,10 +28,18 @@ import { TextSelection } from '@milkdown/prose/state';
 import { callCommand, getHTML, insert, replaceAll } from '@milkdown/utils';
 import { Sparkles } from 'lucide-react';
 import { InlineAiPopover } from '@/components/InlineAiPopover';
+import type { DocSearchOptions, EditorFindState } from '@/core/markdown/docSearch';
 import { setMermaidTheme } from '@/core/markdown/mermaidRenderer';
 import { tryConvertTsvToMarkdownTable } from '@/core/markdown/smartPaste';
 import { storageAdapter } from '@/services/platform';
 import { createDiagramCodeBlockView } from './diagramNodeView';
+import {
+  createFindReplacePlugin,
+  findReplacePluginKey,
+  replaceAllProseMatches,
+  replaceCurrentProseMatch,
+  scrollActiveMatchIntoView,
+} from './findReplacePlugin';
 import { createHtmlImageNodeView, createImageNodeView } from './imageNodeView';
 
 export interface MilkdownEditorHandle {
@@ -39,6 +47,13 @@ export interface MilkdownEditorHandle {
   toggleFormat: (fmt: 'bold' | 'italic' | 'strike' | 'code') => void;
   scrollToLine: (line: number) => void;
   getRenderedHtml: () => string;
+  getSelectedSingleLineText: () => string;
+  setSearch: (options: DocSearchOptions, resetIndex?: boolean) => void;
+  findNext: () => void;
+  findPrev: () => void;
+  replaceCurrent: (replacement: string) => boolean;
+  replaceAll: (replacement: string) => number;
+  clearSearch: () => void;
 }
 
 interface MilkdownEditorProps {
@@ -54,6 +69,7 @@ interface MilkdownEditorProps {
   onOpenSlashMenu: () => void;
   onSaveImage: (fileName: string, base64Data: string) => Promise<string | null>;
   onNotify?: (msg: string) => void;
+  onSearchStateChange?: (state: EditorFindState) => void;
 }
 
 export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorProps>(
@@ -71,6 +87,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
       onOpenSlashMenu,
       onSaveImage,
       onNotify,
+      onSearchStateChange,
     },
     ref,
   ) {
@@ -78,12 +95,14 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
     const editorRef = useRef<Editor | null>(null);
     const lastEmittedMdRef = useRef<string>(markdown);
     const suppressChangeRef = useRef(false);
+    const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const composingRef = useRef(false);
 
     const onChangeRef = useRef(onChange);
     const onOpenSlashRef = useRef(onOpenSlashMenu);
     const onSaveImageRef = useRef(onSaveImage);
     const onNotifyRef = useRef(onNotify);
+    const onSearchStateChangeRef = useRef(onSearchStateChange);
     const typewriterRef = useRef(typewriterMode);
     const resolveImageSrcRef = useRef<(rawSrc: string) => string>((rawSrc) => rawSrc);
 
@@ -91,6 +110,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
     onOpenSlashRef.current = onOpenSlashMenu;
     onSaveImageRef.current = onSaveImage;
     onNotifyRef.current = onNotify;
+    onSearchStateChangeRef.current = onSearchStateChange;
     typewriterRef.current = typewriterMode;
     resolveImageSrcRef.current = (rawSrc: string) =>
       storageAdapter.resolveAssetUrl(assetDocId || docId, rawSrc);
@@ -250,6 +270,119 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
           return mountRef.current?.innerHTML ?? '';
         }
       },
+      getSelectedSingleLineText() {
+        const editor = editorRef.current;
+        if (!editor) return '';
+        let out = '';
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            const { selection, doc } = view.state;
+            if (selection.empty) return;
+            const text = doc.textBetween(selection.from, selection.to, '\n');
+            if (!text.includes('\n') && text.length <= 80) {
+              out = text;
+            }
+          });
+        } catch {
+          // ignore
+        }
+        return out;
+      },
+      setSearch(options, resetIndex = false) {
+        const editor = editorRef.current;
+        if (!editor) return;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            view.dispatch(
+              view.state.tr.setMeta(findReplacePluginKey, {
+                type: 'set',
+                options,
+                resetIndex,
+              }),
+            );
+          });
+          if (resetIndex) {
+            scrollActiveMatchIntoView(mountRef.current);
+          }
+        } catch {
+          // ignore
+        }
+      },
+      findNext() {
+        const editor = editorRef.current;
+        if (!editor) return;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            view.dispatch(
+              view.state.tr.setMeta(findReplacePluginKey, { type: 'step', delta: 1 }),
+            );
+          });
+          scrollActiveMatchIntoView(mountRef.current);
+        } catch {
+          // ignore
+        }
+      },
+      findPrev() {
+        const editor = editorRef.current;
+        if (!editor) return;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            view.dispatch(
+              view.state.tr.setMeta(findReplacePluginKey, { type: 'step', delta: -1 }),
+            );
+          });
+          scrollActiveMatchIntoView(mountRef.current);
+        } catch {
+          // ignore
+        }
+      },
+      replaceCurrent(replacement: string) {
+        const editor = editorRef.current;
+        if (!editor) return false;
+        let replaced = false;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            replaced = replaceCurrentProseMatch(view, replacement);
+          });
+          if (replaced) {
+            scrollActiveMatchIntoView(mountRef.current);
+          }
+        } catch {
+          // ignore
+        }
+        return replaced;
+      },
+      replaceAll(replacement: string) {
+        const editor = editorRef.current;
+        if (!editor) return 0;
+        let count = 0;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            count = replaceAllProseMatches(view, replacement);
+          });
+        } catch {
+          // ignore
+        }
+        return count;
+      },
+      clearSearch() {
+        const editor = editorRef.current;
+        if (!editor) return;
+        try {
+          editor.action((ctx) => {
+            const view = ctx.get(editorViewCtx);
+            view.dispatch(view.state.tr.setMeta(findReplacePluginKey, { type: 'clear' }));
+          });
+        } catch {
+          // ignore
+        }
+      },
     }));
 
     useEffect(() => {
@@ -289,6 +422,7 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
         .use(createDiagramCodeBlockView(onNotifyRef))
         .use(createImageNodeView(resolveImageSrcRef))
         .use(createHtmlImageNodeView(resolveImageSrcRef))
+        .use(createFindReplacePlugin(onSearchStateChangeRef))
         .use(gfm)
         .use(history)
         .use(listener)
@@ -407,6 +541,10 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
 
       return () => {
         disposed = true;
+        if (suppressTimerRef.current) {
+          clearTimeout(suppressTimerRef.current);
+          suppressTimerRef.current = null;
+        }
         container.removeEventListener('compositionstart', handleCompositionStart);
         container.removeEventListener('compositionend', handleCompositionEnd);
         container.removeEventListener('paste', onPaste, true);
@@ -419,16 +557,22 @@ export const MilkdownEditor = forwardRef<MilkdownEditorHandle, MilkdownEditorPro
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [docId]);
 
-    // 外部切换视图或恢复草稿同步至 Milkdown
+    // 外部切换视图、恢复草稿或磁盘热同步更新至 Milkdown（延迟释放抑制标记，避免规范化序列触发误标 dirty）
     useEffect(() => {
       const editor = editorRef.current;
       if (!editor || markdown === lastEmittedMdRef.current) return;
       suppressChangeRef.current = true;
       lastEmittedMdRef.current = markdown;
+      if (suppressTimerRef.current) {
+        clearTimeout(suppressTimerRef.current);
+      }
       try {
         editor.action(replaceAll(markdown));
       } finally {
-        suppressChangeRef.current = false;
+        suppressTimerRef.current = setTimeout(() => {
+          suppressChangeRef.current = false;
+          suppressTimerRef.current = null;
+        }, 80);
       }
     }, [markdown]);
 

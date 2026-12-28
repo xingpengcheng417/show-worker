@@ -7,6 +7,10 @@
   let lastSubmittedPromptText = '';
   let activeAutoReturnTimer = null;
   let collapsed = false;
+  let lastProgressSig = '';
+  let lastProgressAt = 0;
+  const EXT_VERSION =
+    (typeof chrome !== 'undefined' && chrome.runtime?.getManifest?.()?.version) || '1.3.3';
 
   document.getElementById('showworker-gemini-bridge-root')?.remove();
   const host = document.createElement('div');
@@ -112,6 +116,7 @@
         <div class="title">
           <span class="badge">S</span>
           <span>ShowWorker 日报助手</span>
+          <span style="font-size:10px;color:#64748b;font-weight:500;">v${EXT_VERSION}</span>
         </div>
         <button id="swToggle" class="toggle" type="button">收起</button>
       </div>
@@ -1176,7 +1181,7 @@
     return turnEl;
   }
 
-  function getGeminiResponseNodes(sentPrompt = '') {
+  function getGeminiResponseInfo(sentPrompt = '') {
     const editor = findGeminiEditor();
     const filterValid = (nodes) =>
       nodes.filter((el) => {
@@ -1211,7 +1216,10 @@
     ];
     const tier1Raw = filterValid(queryAllCandidatesDeep(tier1Selectors));
     if (tier1Raw.length > 0) {
-      return pruneToTighterNodes(tier1Raw, false);
+      return {
+        nodes: pruneToTighterNodes(tier1Raw, false),
+        matchedTier: 'tier1',
+      };
     }
 
     // Tier 2：从回复底部操作栏（好评/差评/重新生成/非代码块复制）向上锚定单轮回复容器
@@ -1251,7 +1259,10 @@
       }
     }
     if (tier2Containers.length > 0) {
-      return pruneToTighterNodes(tier2Containers, true);
+      return {
+        nodes: pruneToTighterNodes(tier2Containers, true),
+        matchedTier: 'tier2',
+      };
     }
 
     // Tier 3：主会话区 Markdown 结构兜底（适配无语义类名且尚未出现底部操作栏的流式输出）
@@ -1315,9 +1326,125 @@
       }
     }
     if (tier3Candidates.length > 0) {
-      return pruneToTighterNodes(tier3Candidates, true);
+      return {
+        nodes: pruneToTighterNodes(tier3Candidates, true),
+        matchedTier: 'tier3',
+      };
     }
-    return [];
+    return { nodes: [], matchedTier: 'none' };
+  }
+
+  function getGeminiResponseNodes(sentPrompt = '') {
+    return getGeminiResponseInfo(sentPrompt).nodes;
+  }
+
+  function collectSanitizedDomDiagnostic(extra = {}) {
+    try {
+      const editor = findGeminiEditor();
+      const rawPath = window.location.pathname || '/';
+      const pathnameShape = rawPath.replace(/^\/app\/[^/]+/, '/app/<id>');
+      const tier1Selectors = [
+        'model-response message-content .markdown-main-panel',
+        'model-response message-content .markdown',
+        'model-response .markdown-main-panel',
+        'model-response .markdown',
+        'message-content .markdown-main-panel',
+        'message-content .markdown',
+        '.response-content .markdown',
+        '.markdown-main-panel',
+        'structured-content-container',
+        '[data-message-author-role="model"]',
+        '[data-message-author-role="assistant"]',
+        '[data-test-id*="model-response"]',
+      ];
+      const tier1Count = queryAllCandidatesDeep(tier1Selectors).filter(
+        (el) => !isExcludedResponseNode(el, editor),
+      ).length;
+      const tier2ActionBtns = queryAllCandidatesDeep(['button']).filter((b) =>
+        isResponseActionButton(b, true),
+      ).length;
+      const info = extra.respInfo || getGeminiResponseInfo(lastSubmittedPromptText);
+      const lastResp = info.nodes.length > 0 ? info.nodes[info.nodes.length - 1] : null;
+      let openShadowHostCount = 0;
+      const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+      let cur = walker.currentNode;
+      while (cur) {
+        if (cur.id !== 'showworker-gemini-bridge-root' && cur.shadowRoot) {
+          openShadowHostCount += 1;
+        }
+        cur = walker.nextNode();
+      }
+      const stopBtnVisible = queryAllCandidatesDeep([
+        'button[aria-label*="停止"]',
+        'button[aria-label*="Stop"]',
+        'button.stop-button',
+      ]).some((el) => isElementVisible(el) && !closestAcrossShadow(el, THOUGHT_NOISE_SELECTOR));
+
+      const payload = {
+        extVersion: EXT_VERSION,
+        host: window.location.host || 'gemini.google.com',
+        pathnameShape,
+        readyState: document.readyState,
+        hasEditor: Boolean(editor),
+        editorTag: editor ? editor.tagName.toLowerCase() : null,
+        editorRole: editor ? editor.getAttribute('role') || null : null,
+        hasSendBtn: Boolean(findGeminiSendButton()),
+        hasStopBtn: stopBtnVisible,
+        isGenerating: isGeminiGenerating(),
+        tierCounts: {
+          tier1: tier1Count,
+          tier2: tier2ActionBtns,
+          tier3: info.matchedTier === 'tier3' ? info.nodes.length : 0,
+        },
+        matchedTier: info.matchedTier,
+        userNodeCount: getGeminiUserQueryNodes().length,
+        openShadowHostCount,
+        hasMainRoot: queryAllCandidatesDeep([CONVERSATION_ROOT_SELECTOR]).length > 0,
+        hasCompletionActionBar: lastResp ? hasCompletionActionBar(lastResp) : false,
+        stage: extra.stage || 'unknown',
+        outputChars: typeof extra.outputChars === 'number' ? extra.outputChars : 0,
+      };
+      return JSON.stringify(payload);
+    } catch (err) {
+      return JSON.stringify({
+        extVersion: EXT_VERSION,
+        error: err?.message || 'diagnostic-failed',
+      });
+    }
+  }
+
+  function reportBridgeProgress(stage, message, extra = {}) {
+    try {
+      const now = Date.now();
+      const sig = `${stage}:${extra.promptId || ''}`;
+      if (sig === lastProgressSig && !extra.force && now - lastProgressAt < 1500) {
+        return;
+      }
+      lastProgressSig = sig;
+      lastProgressAt = now;
+      const msg = {
+        target: 'gemini',
+        promptId: extra.promptId || undefined,
+        stage,
+        message: String(message || '').slice(0, 240),
+        outputChars: typeof extra.outputChars === 'number' ? extra.outputChars : undefined,
+        matchedTier: extra.matchedTier || undefined,
+        extensionVersion: EXT_VERSION,
+        diagnosticSummary: extra.diagnosticSummary || undefined,
+      };
+      if (bgPort) {
+        try {
+          bgPort.postMessage({ type: 'SW_PROGRESS', ...msg });
+        } catch {
+          // fallback below
+        }
+      }
+      void chrome.runtime
+        .sendMessage({ type: 'BRIDGE_REPORT_PROGRESS', ...msg })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
   }
 
   function extractLatestGeminiMarkdown(sentPrompt = lastSubmittedPromptText) {
@@ -1407,20 +1534,32 @@
     const startedAt = Date.now();
     let lastObservedText = '';
     let stableTicks = 0;
+    let diag25sSent = false;
     const isInline = taskMeta.taskKind === 'inline_ai';
     const minLen = isInline ? 2 : 25;
     const sentPrompt = baseline.promptText || lastSubmittedPromptText;
+    const promptId = taskMeta.promptId || '';
 
     setStatus('⏳ 已自动发送，正在等待 Gemini 生成完毕后自动回传 ShowWorker...');
+    reportBridgeProgress('submitted', '已发送至 Gemini，等待开始回复...', {
+      promptId,
+      force: true,
+    });
 
     activeAutoReturnTimer = setInterval(async () => {
       if (Date.now() - startedAt > 300000) {
         stopAutoReturnWatcher();
         setStatus('等待超时，若已生成完成请手动点击下方「回传最新日报到 ShowWorker」。');
+        reportBridgeProgress('timeout', '等待 Gemini 回复超时（5 分钟）', {
+          promptId,
+          force: true,
+          diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'timeout' }),
+        });
         return;
       }
 
-      const nodes = getGeminiResponseNodes(sentPrompt);
+      const respInfo = getGeminiResponseInfo(sentPrompt);
+      const nodes = respInfo.nodes;
       const curLastResp = nodes.length > 0 ? nodes[nodes.length - 1] : null;
       const latest = extractLatestGeminiMarkdown(sentPrompt);
       const changed =
@@ -1428,8 +1567,26 @@
         nodes.length > baseline.responseCount ||
         (latest && latest !== baseline.responseText);
       if (!changed) {
-        if (isGeminiGenerating()) {
+        const generatingNow = isGeminiGenerating();
+        if (generatingNow) {
           setStatus('🤔 Gemini 正在深度思考/准备回复，完成后将自动回传 ShowWorker...');
+          reportBridgeProgress('thinking', 'Gemini 正在深度思考/准备回复...', { promptId });
+        }
+        if (!diag25sSent && Date.now() - startedAt >= 25000) {
+          diag25sSent = true;
+          reportBridgeProgress(
+            generatingNow ? 'thinking' : 'submitted',
+            '已等待超过 25 秒尚未检测到新回复，已附带脱敏 DOM 诊断摘要',
+            {
+              promptId,
+              matchedTier: respInfo.matchedTier,
+              force: true,
+              diagnosticSummary: collectSanitizedDomDiagnostic({
+                stage: 'waiting_25s',
+                respInfo,
+              }),
+            },
+          );
         }
         return;
       }
@@ -1442,6 +1599,17 @@
         setStatus(
           '⚠️ Gemini 触发了安全拒答：请回 ShowWorker 取消勾选涉及代理/脚本/敏感词的个人会话后重试，或改选「网页端 ChatGPT 一键托管」。',
         );
+        reportBridgeProgress('failed', 'Gemini 触发安全拒答', {
+          promptId,
+          outputChars: latest.length,
+          matchedTier: respInfo.matchedTier,
+          force: true,
+          diagnosticSummary: collectSanitizedDomDiagnostic({
+            stage: 'refusal',
+            outputChars: latest.length,
+            respInfo,
+          }),
+        });
         return;
       }
 
@@ -1453,6 +1621,11 @@
         lastObservedText = latest;
         stableTicks = 0;
         setStatus(`✍️ Gemini 正在生成（已输出 ${latest.length} 字）...`);
+        reportBridgeProgress('streaming', `Gemini 正在生成（已输出 ${latest.length} 字）...`, {
+          promptId,
+          outputChars: latest.length,
+          matchedTier: respInfo.matchedTier,
+        });
         return;
       }
 
@@ -1466,6 +1639,12 @@
       if (stableTicks >= (turnCompleted ? 2 : 3)) {
         stopAutoReturnWatcher();
         setStatus('🚀 生成完毕，正在自动回传到 ShowWorker...');
+        reportBridgeProgress('pushing', `生成完毕，正在自动回传（${latest.length} 字）...`, {
+          promptId,
+          outputChars: latest.length,
+          matchedTier: respInfo.matchedTier,
+          force: true,
+        });
         const payload = {
           type: 'BRIDGE_PUSH_REPORT',
           markdown: latest,
@@ -1482,8 +1661,25 @@
         }
         if (pushRes?.ok) {
           setStatus(`✅ 日报（约 ${latest.length} 字）已自动回传并保存至 ShowWorker！`);
+          reportBridgeProgress('completed', `已回传 ${latest.length} 字`, {
+            promptId,
+            outputChars: latest.length,
+            matchedTier: respInfo.matchedTier,
+            force: true,
+          });
         } else {
           setStatus(`自动回传失败：${pushRes?.error || '请检查 ShowWorker 连接'}`);
+          reportBridgeProgress('failed', `自动回传失败：${pushRes?.error || '连接异常'}`, {
+            promptId,
+            outputChars: latest.length,
+            matchedTier: respInfo.matchedTier,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({
+              stage: 'push_failed',
+              outputChars: latest.length,
+              respInfo,
+            }),
+          });
         }
       }
     }, 900);
@@ -1625,7 +1821,13 @@
       const taskMeta = {
         taskKind: pending.taskKind || '',
         requestId: pending.requestId || '',
+        promptId: pending.promptId || '',
       };
+
+      reportBridgeProgress('filling', '正在填入 Gemini 输入框...', {
+        promptId: taskMeta.promptId,
+        force: true,
+      });
 
       if (pending.autoSubmit) {
         await sleep(350);
@@ -1635,6 +1837,10 @@
             startAutoReturnWatcher(pending.dateLabel || '', baseline, taskMeta);
           } else {
             setStatus(`已自动填入并发送 ${pending.dateLabel || ''} 素材，完成后点击下方按钮回传。`);
+            reportBridgeProgress('submitted', '已自动发送，请完成后手动回传', {
+              promptId: taskMeta.promptId,
+              force: true,
+            });
           }
         } else if (!result.filled) {
           if (pending.autoReturn) {
@@ -1643,6 +1849,11 @@
           setStatus(
             '⚠️ 未能自动写入新版 Gemini 输入框，素材已复制在剪贴板中，请直接在输入框按 Ctrl+V 粘贴并发送（发送后将自动回传）！',
           );
+          reportBridgeProgress('failed', '未能自动写入 Gemini 输入框，请手动粘贴发送', {
+            promptId: taskMeta.promptId,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'fill_failed' }),
+          });
         } else {
           if (!editorStillHasText(pending.prompt)) {
             await fillPromptIntoEditorAsync(pending.prompt);
@@ -1653,13 +1864,27 @@
           setStatus(
             '⚠️ 自动点击发送未确认成功，日报素材已保留在输入框中；请手动点发送，完成后将自动回传！',
           );
+          reportBridgeProgress('failed', '自动发送未确认成功，请手动点击发送', {
+            promptId: taskMeta.promptId,
+            force: true,
+            diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'send_unconfirmed' }),
+          });
         }
       } else if (fillRes.ok) {
         setStatus(`已填入 ${pending.dateLabel || ''} 日报素材，请核对后发送，完成后点下方按钮回传。`);
+        reportBridgeProgress('submitted', '已填入素材，等待手动发送', {
+          promptId: taskMeta.promptId,
+          force: true,
+        });
       } else {
         setStatus(
           '⚠️ 未能自动写入新版 Gemini 输入框，素材已复制在剪贴板中，请直接按 Ctrl+V 粘贴。',
         );
+        reportBridgeProgress('failed', '未能自动写入 Gemini 输入框', {
+          promptId: taskMeta.promptId,
+          force: true,
+          diagnosticSummary: collectSanitizedDomDiagnostic({ stage: 'fill_failed' }),
+        });
       }
     } finally {
       isExecutingPrompt = false;

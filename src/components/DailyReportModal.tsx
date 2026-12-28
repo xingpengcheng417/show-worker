@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   CalendarRange,
@@ -29,6 +31,7 @@ import { buildPeriodSynthesisPrompt } from '@/core/markdown/imFormatter';
 import type {
   AllQuotasSummary,
   ArchiveReportItem,
+  BridgeTaskProgress,
   ConversationSource,
   DailyBridgeInfo,
   DailyConversation,
@@ -67,6 +70,7 @@ import {
   type DatePreset,
 } from '@/services/daily/dailyService';
 import { copyAsImPlainText } from '@/services/export/exportService';
+import { isTauriRuntime } from '@/services/platform';
 
 const REDACTION_PREFS_KEY = 'showworker:daily-redaction:v1';
 const PROJECT_OVERRIDES_KEY = 'showworker:daily-project-overrides:v1';
@@ -458,6 +462,10 @@ export function DailyReportModal({
   const [bridgeInfo, setBridgeInfo] = useState<DailyBridgeInfo | null>(null);
   const [showBridgePanel, setShowBridgePanel] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [liveBridgeProgress, setLiveBridgeProgress] = useState<BridgeTaskProgress | null>(null);
+  const [waitingStartedAt, setWaitingStartedAt] = useState<number | null>(null);
+  const [waitingElapsedSec, setWaitingElapsedSec] = useState(0);
+  const [copiedDiag, setCopiedDiag] = useState(false);
 
   const dateLabel = useMemo(
     () => formatDateRangeLabel(startDate, endDate),
@@ -665,6 +673,9 @@ export function DailyReportModal({
         detectGeneratorProviders(),
       ]);
       setBridgeInfo(info);
+      if (info?.lastProgress) {
+        setLiveBridgeProgress((prev) => prev ?? info.lastProgress ?? null);
+      }
       setProviders(detected);
     } catch {
       // ignore in web preview
@@ -823,6 +834,9 @@ export function DailyReportModal({
     if (!incomingReport || incomingReport.id === lastHandledReportId) return;
     setLastHandledReportId(incomingReport.id);
     setWaitingWebTarget(null);
+    setWaitingStartedAt(null);
+    setWaitingElapsedSec(0);
+    setLiveBridgeProgress(null);
     setReportDraft(incomingReport.markdown);
     setLastGenerateMeta(`网页端自动回传（${incomingReport.receivedAt}）`);
     setRightTab('report');
@@ -1207,6 +1221,15 @@ export function DailyReportModal({
       });
       if (autoReturn) {
         setWaitingWebTarget(target);
+        setWaitingStartedAt(Date.now());
+        setWaitingElapsedSec(0);
+        setLiveBridgeProgress({
+          target,
+          promptId: queued?.promptId ?? null,
+          stage: 'queued',
+          message: `已派发至网页端 ${label}，等待扩展接管...`,
+          updatedAt: new Date().toLocaleTimeString(),
+        });
       }
       await refreshBridgeAndProviders();
 
@@ -1234,7 +1257,76 @@ export function DailyReportModal({
       }
     } catch (err) {
       setWaitingWebTarget(null);
+      setWaitingStartedAt(null);
+      setWaitingElapsedSec(0);
       onNotify(`发送到网页端 ${label} 失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<BridgeTaskProgress>('showworker://bridge-progress', (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      setLiveBridgeProgress(payload);
+      if (payload.diagnosticSummary) {
+        setBridgeInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                lastDiagnosticSummary: payload.diagnosticSummary,
+                lastDiagnosticAt: payload.updatedAt,
+              }
+            : prev,
+        );
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || (!showBridgePanel && !waitingWebTarget)) return;
+    const timer = setInterval(() => {
+      void getDailyBridgeInfo()
+        .then((info) => {
+          if (info) setBridgeInfo(info);
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [open, showBridgePanel, waitingWebTarget]);
+
+  useEffect(() => {
+    if (!waitingWebTarget || !waitingStartedAt) {
+      setWaitingElapsedSec(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setWaitingElapsedSec(Math.floor((Date.now() - waitingStartedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [waitingWebTarget, waitingStartedAt]);
+
+  const latestDiagnosticSummary =
+    liveBridgeProgress?.diagnosticSummary || bridgeInfo?.lastDiagnosticSummary || '';
+
+  const handleCopyDiagnostic = async () => {
+    if (!latestDiagnosticSummary) return;
+    try {
+      await navigator.clipboard.writeText(latestDiagnosticSummary);
+      setCopiedDiag(true);
+      setTimeout(() => setCopiedDiag(false), 1800);
+      onNotify('已复制脱敏 DOM 诊断摘要（不含任何正文或提示词）');
+    } catch {
+      onNotify('复制诊断摘要失败，请检查剪贴板权限');
     }
   };
 
@@ -1420,16 +1512,38 @@ export function DailyReportModal({
               onClick={() => setShowBridgePanel((v) => !v)}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer hover:opacity-85"
               style={{
-                borderColor: 'var(--border-subtle)',
-                backgroundColor: showBridgePanel ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+                borderColor: bridgeInfo?.extensionOutdated
+                  ? 'rgba(245, 158, 11, 0.7)'
+                  : 'var(--border-subtle)',
+                backgroundColor: showBridgePanel
+                  ? 'var(--accent-soft)'
+                  : bridgeInfo?.extensionOutdated
+                    ? 'rgba(245, 158, 11, 0.14)'
+                    : 'var(--bg-canvas)',
               }}
-              title="配置网页端 Gemini / ChatGPT 伴侣扩展"
+              title="配置与诊断网页端 Gemini / ChatGPT 伴侣扩展"
             >
-              <Plug
-                className="w-3.5 h-3.5"
-                style={{ color: bridgeInfo?.running ? '#10b981' : 'var(--text-muted)' }}
-              />
-              <span>网页桥接</span>
+              {bridgeInfo?.extensionOutdated ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              ) : (
+                <Plug
+                  className="w-3.5 h-3.5"
+                  style={{
+                    color: bridgeInfo?.extensionOnline
+                      ? '#10b981'
+                      : bridgeInfo?.running
+                        ? '#3b82f6'
+                        : 'var(--text-muted)',
+                  }}
+                />
+              )}
+              <span>
+                {bridgeInfo?.extensionOutdated
+                  ? '扩展需更新'
+                  : bridgeInfo?.extensionOnline && bridgeInfo.connectedExtensionVersion
+                    ? `桥接 v${bridgeInfo.connectedExtensionVersion}`
+                    : '网页桥接'}
+              </span>
             </button>
 
             <button
@@ -1509,6 +1623,28 @@ export function DailyReportModal({
               <span>
                 端口：<code className="font-editor-mono">127.0.0.1:{bridgeInfo?.port ?? 27182}</code>
               </span>
+              <span className="flex items-center gap-1">
+                扩展状态：
+                <strong
+                  className={
+                    bridgeInfo?.extensionOnline ? 'text-emerald-600' : 'text-slate-500'
+                  }
+                >
+                  {bridgeInfo?.extensionOnline ? '在线' : '未连接'}
+                </strong>
+                {bridgeInfo?.connectedExtensionVersion && (
+                  <code className="font-editor-mono">v{bridgeInfo.connectedExtensionVersion}</code>
+                )}
+                {bridgeInfo?.bundledExtensionVersion && (
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    （应用内置 v{bridgeInfo.bundledExtensionVersion}）
+                  </span>
+                )}
+              </span>
+              <span style={{ color: 'var(--text-muted)' }}>
+                标签数：Gemini {bridgeInfo?.geminiTabCount ?? 0} / ChatGPT{' '}
+                {bridgeInfo?.chatgptTabCount ?? 0}
+              </span>
               <span className="flex items-center gap-1.5">
                 Token：
                 <code className="font-editor-mono">
@@ -1526,6 +1662,37 @@ export function DailyReportModal({
                 </button>
               </span>
             </div>
+            {bridgeInfo?.extensionOutdated && (
+              <div className="px-2.5 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>
+                    检测到已加载扩展版本（v{bridgeInfo.connectedExtensionVersion}）落后于应用内置版本（v
+                    {bridgeInfo.bundledExtensionVersion}），请点击右侧「打开扩展文件夹」并在浏览器扩展页点击刷新，然后刷新 Gemini / ChatGPT 标签页。
+                  </span>
+                </span>
+              </div>
+            )}
+            {latestDiagnosticSummary && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                <span style={{ color: 'var(--text-muted)' }}>
+                  最近诊断（{liveBridgeProgress?.updatedAt || bridgeInfo?.lastDiagnosticAt || '已采集'}）：仅含脱敏 DOM 层级与命中统计，不含任何正文或提示词
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDiagnostic()}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded border cursor-pointer hover:opacity-85"
+                  style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                >
+                  {copiedDiag ? (
+                    <Check className="w-3 h-3 text-emerald-500" />
+                  ) : (
+                    <ClipboardCopy className="w-3 h-3" />
+                  )}
+                  <span>{copiedDiag ? '已复制诊断' : '复制脱敏 DOM 诊断摘要'}</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -2594,14 +2761,38 @@ export function DailyReportModal({
 
                     <div className="flex items-center gap-1.5">
                       {waitingWebTarget && (
-                        <button
-                          type="button"
-                          onClick={() => setWaitingWebTarget(null)}
-                          className="px-2.5 py-1.5 rounded-lg border cursor-pointer text-[11px]"
-                          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
-                        >
-                          取消等待
-                        </button>
+                        <>
+                          {latestDiagnosticSummary &&
+                            ((liveBridgeProgress &&
+                              ['failed', 'timeout'].includes(liveBridgeProgress.stage)) ||
+                              waitingElapsedSec >= 25) && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyDiagnostic()}
+                                className="px-2.5 py-1.5 rounded-lg border border-amber-500/50 bg-amber-500/10 cursor-pointer text-[11px] flex items-center gap-1"
+                                title="复制脱敏 DOM 诊断摘要（不含任何正文或提示词）"
+                              >
+                                {copiedDiag ? (
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                ) : (
+                                  <ClipboardCopy className="w-3 h-3 text-amber-600" />
+                                )}
+                                <span>{copiedDiag ? '已复制诊断' : '复制脱敏诊断'}</span>
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWaitingWebTarget(null);
+                              setWaitingStartedAt(null);
+                              setWaitingElapsedSec(0);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border cursor-pointer text-[11px]"
+                            style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+                          >
+                            取消等待
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -2626,8 +2817,10 @@ export function DailyReportModal({
                         ) : waitingWebTarget ? (
                           <>
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span>
-                              等待网页端 {waitingWebTarget === 'chatgpt' ? 'ChatGPT' : 'Gemini'} 自动回传...
+                            <span className="max-w-[260px] truncate">
+                              {liveBridgeProgress && liveBridgeProgress.target === waitingWebTarget
+                                ? liveBridgeProgress.message
+                                : `等待网页端 ${waitingWebTarget === 'chatgpt' ? 'ChatGPT' : 'Gemini'} 自动回传...`}
                             </span>
                           </>
                         ) : (

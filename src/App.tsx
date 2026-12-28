@@ -4,9 +4,11 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ArrowLeftRight, Bell, Code2, Eye, X } from 'lucide-react';
 import { extractFrontmatter } from '@/core/markdown/frontmatter';
 import { isModKey } from '@/core/shortcuts/keymap';
+import { EMPTY_FIND_STATE, type EditorFindState } from '@/core/markdown/docSearch';
 import { MilkdownEditor, type MilkdownEditorHandle } from '@/editor/wysiwyg/MilkdownEditor';
-import { SourceEditor } from '@/editor/source/SourceEditor';
+import { SourceEditor, type SourceEditorHandle } from '@/editor/source/SourceEditor';
 import { useEditorStore } from '@/services/store/useEditorStore';
+import { FindReplaceBar } from './components/FindReplaceBar';
 import { FrontmatterCard } from './components/FrontmatterCard';
 import { MobileToolbar, type QuickActionType } from './components/MobileToolbar';
 import { RichPreviewPanel } from './components/RichPreviewPanel';
@@ -21,7 +23,11 @@ import { ImPublishModal } from './components/ImPublishModal';
 import { QuickOpenModal } from './components/QuickOpenModal';
 import { QuickMemoModal } from './components/QuickMemoModal';
 import { InsightsModal } from './components/InsightsModal';
-import type { DailyReminderPayload, IncomingDailyReport } from './core/models';
+import type {
+  DailyReminderPayload,
+  IncomingDailyReport,
+  WorkspaceFsChangeBatch,
+} from './core/models';
 import {
   copyAsImPlainText,
   copyAsRichDocument,
@@ -76,9 +82,21 @@ export function App() {
     fileName?: string;
     dateLabel?: string;
   }>({ open: false, markdown: '' });
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findReplacement, setFindReplacement] = useState('');
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findReplaceExpanded, setFindReplaceExpanded] = useState(false);
+  const [findFocusSignal, setFindFocusSignal] = useState(0);
+  const [findState, setFindState] = useState<EditorFindState>(EMPTY_FIND_STATE);
   const wysiwygRef = useRef<MilkdownEditorHandle | null>(null);
+  const sourceRef = useRef<SourceEditorHandle | null>(null);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const splitScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const getActiveFindHandle = () =>
+    store.session?.viewMode === 'source' ? sourceRef.current : wysiwygRef.current;
 
   useEffect(() => {
     void store.bootstrap();
@@ -108,6 +126,7 @@ export function App() {
     let unlistenTrayDaily: (() => void) | undefined;
     let unlistenTrayInsights: (() => void) | undefined;
     let unlistenDailyReminder: (() => void) | undefined;
+    let unlistenFsChanged: (() => void) | undefined;
 
     listen<string>('showworker://open-file', (event) => {
       if (event.payload) {
@@ -174,6 +193,15 @@ export function App() {
       else unlistenDailyReminder = fn;
     });
 
+    listen<WorkspaceFsChangeBatch>('showworker://workspace-fs-changed', (event) => {
+      if (event.payload) {
+        void store.handleWorkspaceFsChange(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenFsChanged = fn;
+    });
+
     getCurrentWindow()
       .onDragDropEvent((event) => {
         if (event.payload.type === 'drop') {
@@ -200,11 +228,12 @@ export function App() {
       unlistenTrayDaily?.();
       unlistenTrayInsights?.();
       unlistenDailyReminder?.();
+      unlistenFsChanged?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 全局快捷键：Mod+/ 切换模式，Mod+S 保存，Mod+\ 切换侧栏，Mod+P 快跳，Mod+Shift+M 速记，Mod+W 关标签，Mod+Shift+F 搜索
+  // 全局快捷键：Mod+/ 切换模式，Mod+S 保存，Mod+\ 切换侧栏，Mod+P 快跳，Mod+F/H 文档内查找替换，Mod+Shift+M 速记，Mod+W 关标签，Mod+Shift+F 全工作区搜索
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isModKey(e, store.platform)) return;
@@ -221,6 +250,26 @@ export function App() {
       } else if (!e.shiftKey && lower === 'p') {
         e.preventDefault();
         setQuickOpenModalOpen(true);
+      } else if (!e.shiftKey && lower === 'f') {
+        if (!store.session) return;
+        e.preventDefault();
+        const selected = getActiveFindHandle()?.getSelectedSingleLineText() ?? '';
+        if (selected) {
+          setFindQuery(selected);
+        }
+        setFindReplaceExpanded(false);
+        setFindOpen(true);
+        setFindFocusSignal((n) => n + 1);
+      } else if (!e.shiftKey && lower === 'h') {
+        if (!store.session) return;
+        e.preventDefault();
+        const selected = getActiveFindHandle()?.getSelectedSingleLineText() ?? '';
+        if (selected) {
+          setFindQuery(selected);
+        }
+        setFindReplaceExpanded(true);
+        setFindOpen(true);
+        setFindFocusSignal((n) => n + 1);
       } else if (e.shiftKey && lower === 'm') {
         e.preventDefault();
         setQuickMemoModalOpen(true);
@@ -237,6 +286,34 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [store]);
+
+  // 同步当前文档内查找条件至激活编辑器（兼容 WYSIWYG <-> 源码切换与标签切换）
+  useEffect(() => {
+    const options = {
+      query: findQuery,
+      caseSensitive: findCaseSensitive,
+      regex: findRegex,
+    };
+    if (!findOpen || !findQuery) {
+      wysiwygRef.current?.clearSearch();
+      sourceRef.current?.clearSearch();
+      setFindState(EMPTY_FIND_STATE);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const handle =
+        store.session?.viewMode === 'source' ? sourceRef.current : wysiwygRef.current;
+      handle?.setSearch(options, true);
+    }, store.session?.viewMode === 'wysiwyg' ? 120 : 10);
+    return () => clearTimeout(timer);
+  }, [
+    findOpen,
+    findQuery,
+    findCaseSensitive,
+    findRegex,
+    store.session?.docId,
+    store.session?.viewMode,
+  ]);
 
   const { body } = useMemo(() => {
     if (!store.session) return { body: '' };
@@ -495,6 +572,36 @@ export function App() {
         </div>
       )}
 
+      {store.session?.syncConflict === 'external_deleted' && (
+        <div
+          className="px-4 py-2 text-xs flex items-center justify-between border-b bg-red-500/15 no-print"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <span>磁盘上的该文件已被外部删除或移动，是否重新写回磁盘？</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void store.resolveExternalConflict('keep')}
+              className="px-2.5 py-1 rounded font-medium bg-red-600 text-white cursor-pointer"
+            >
+              重新保存到磁盘
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (store.session) {
+                  void store.closeTab(store.session.uri);
+                }
+              }}
+              className="px-2.5 py-1 rounded border cursor-pointer"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              关闭此标签
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex-1 flex min-h-0 relative overflow-hidden print-expand">
         <Sidebar
           visible={store.machineState.sidebarVisible}
@@ -554,7 +661,41 @@ export function App() {
               style={{ borderColor: 'var(--border-subtle)' }}
             >
               {/* 左侧主编辑区 */}
-              <div className="flex-1 min-h-0 flex flex-col overflow-hidden print-expand">
+              <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden print-expand">
+                <FindReplaceBar
+                  open={findOpen}
+                  query={findQuery}
+                  replacement={findReplacement}
+                  caseSensitive={findCaseSensitive}
+                  regex={findRegex}
+                  replaceExpanded={findReplaceExpanded}
+                  focusSignal={findFocusSignal}
+                  total={findState.total}
+                  activeIndex={findState.activeIndex}
+                  error={findState.error}
+                  onQueryChange={setFindQuery}
+                  onReplacementChange={setFindReplacement}
+                  onToggleCaseSensitive={() => setFindCaseSensitive((v) => !v)}
+                  onToggleRegex={() => setFindRegex((v) => !v)}
+                  onToggleReplaceExpanded={() => setFindReplaceExpanded((v) => !v)}
+                  onFindNext={() => getActiveFindHandle()?.findNext()}
+                  onFindPrev={() => getActiveFindHandle()?.findPrev()}
+                  onReplaceCurrent={() => {
+                    getActiveFindHandle()?.replaceCurrent(findReplacement);
+                  }}
+                  onReplaceAll={() => {
+                    const count = getActiveFindHandle()?.replaceAll(findReplacement) ?? 0;
+                    if (count > 0) {
+                      store.notify(`已替换 ${count} 处匹配项（支持 Ctrl+Z 撤销）`);
+                    }
+                  }}
+                  onClose={() => {
+                    setFindOpen(false);
+                    wysiwygRef.current?.clearSearch();
+                    sourceRef.current?.clearSearch();
+                    setFindState(EMPTY_FIND_STATE);
+                  }}
+                />
                 {store.session.viewMode === 'wysiwyg' ? (
                   <div
                     ref={canvasScrollRef}
@@ -581,6 +722,7 @@ export function App() {
                       onOpenSlashMenu={() => store.setSlashMenuOpen(true)}
                       onSaveImage={(fileName, b64) => store.saveImageAsset(fileName, b64)}
                       onNotify={(msg) => store.notify(msg)}
+                      onSearchStateChange={setFindState}
                     />
 
                     <RichPreviewPanel
@@ -591,12 +733,14 @@ export function App() {
                 ) : (
                   <div className="flex-1 min-h-0">
                     <SourceEditor
+                      ref={sourceRef}
                       docId={store.session.docId}
                       value={store.session.currentContent}
                       scrollToLine={store.pendingScrollLine}
                       onScrolled={() => store.requestScrollToLine(null)}
                       onChange={(nextFull) => store.updateFullContent(nextFull)}
                       onNotify={(msg) => store.notify(msg)}
+                      onSearchStateChange={setFindState}
                     />
                   </div>
                 )}

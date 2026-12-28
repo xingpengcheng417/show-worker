@@ -1,13 +1,37 @@
-import { useEffect, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
-import { EditorState } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers } from '@codemirror/view';
+import { EditorState, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, EditorView, keymap, lineNumbers, type DecorationSet } from '@codemirror/view';
 import { Sparkles } from 'lucide-react';
 import { InlineAiPopover } from '@/components/InlineAiPopover';
+import {
+  computeReplacementText,
+  EMPTY_FIND_STATE,
+  findTextMatches,
+  type DocSearchOptions,
+  type EditorFindState,
+  type TextMatchRange,
+} from '@/core/markdown/docSearch';
 import { tryConvertTsvToMarkdownTable } from '@/core/markdown/smartPaste';
+
+export interface SourceEditorHandle {
+  getSelectedSingleLineText: () => string;
+  setSearch: (options: DocSearchOptions, resetIndex?: boolean) => void;
+  findNext: () => void;
+  findPrev: () => void;
+  replaceCurrent: (replacement: string) => boolean;
+  replaceAll: (replacement: string) => number;
+  clearSearch: () => void;
+}
 
 interface SourceEditorProps {
   docId: string;
@@ -16,22 +40,131 @@ interface SourceEditorProps {
   onChange: (nextValue: string) => void;
   onScrolled: () => void;
   onNotify?: (msg: string) => void;
+  onSearchStateChange?: (state: EditorFindState) => void;
 }
 
-export function SourceEditor({
-  docId,
-  value,
-  scrollToLine,
-  onChange,
-  onScrolled,
-  onNotify,
-}: SourceEditorProps) {
+type CmFindMeta =
+  | { type: 'set'; options: DocSearchOptions; resetIndex?: boolean }
+  | { type: 'step'; delta: 1 | -1 }
+  | { type: 'clear' };
+
+interface CmFindState {
+  options: DocSearchOptions;
+  matches: TextMatchRange[];
+  activeIndex: number;
+  error: string | null;
+  decorations: DecorationSet;
+}
+
+const cmFindEffect = StateEffect.define<CmFindMeta>();
+const cmMatchMark = Decoration.mark({ class: 'sw-find-match' });
+const cmActiveMark = Decoration.mark({ class: 'sw-find-match sw-find-match-active' });
+
+const EMPTY_CM_OPTIONS: DocSearchOptions = {
+  query: '',
+  caseSensitive: false,
+  regex: false,
+};
+
+function buildCmDecorations(matches: TextMatchRange[], activeIndex: number): DecorationSet {
+  if (matches.length === 0) return Decoration.none;
+  return Decoration.set(
+    matches.map((m, idx) =>
+      (idx === activeIndex ? cmActiveMark : cmMatchMark).range(m.start, m.end),
+    ),
+    true,
+  );
+}
+
+function emptyCmFindState(): CmFindState {
+  return {
+    options: EMPTY_CM_OPTIONS,
+    matches: [],
+    activeIndex: -1,
+    error: null,
+    decorations: Decoration.none,
+  };
+}
+
+const cmFindField = StateField.define<CmFindState>({
+  create: () => emptyCmFindState(),
+  update(prev, tr) {
+    let next = prev;
+    let needsRecompute = tr.docChanged && Boolean(prev.options.query);
+    let forceReset = false;
+
+    for (const ef of tr.effects) {
+      if (!ef.is(cmFindEffect)) continue;
+      const meta = ef.value;
+      if (meta.type === 'clear') {
+        return emptyCmFindState();
+      }
+      if (meta.type === 'set') {
+        const changed =
+          meta.options.query !== next.options.query ||
+          meta.options.caseSensitive !== next.options.caseSensitive ||
+          meta.options.regex !== next.options.regex;
+        next = { ...next, options: meta.options };
+        needsRecompute = true;
+        forceReset = Boolean(meta.resetIndex || changed || next.activeIndex < 0);
+      } else if (meta.type === 'step') {
+        if (next.matches.length > 0) {
+          const idx =
+            (next.activeIndex + meta.delta + next.matches.length) % next.matches.length;
+          next = {
+            ...next,
+            activeIndex: idx,
+            decorations: buildCmDecorations(next.matches, idx),
+          };
+        }
+      }
+    }
+
+    if (needsRecompute) {
+      if (!next.options.query) {
+        return emptyCmFindState();
+      }
+      const { matches, error } = findTextMatches(tr.state.doc.toString(), next.options);
+      const activeIndex =
+        matches.length === 0
+          ? -1
+          : forceReset || next.activeIndex < 0
+            ? 0
+            : Math.max(0, Math.min(next.activeIndex, matches.length - 1));
+      return {
+        options: next.options,
+        matches,
+        activeIndex,
+        error,
+        decorations: buildCmDecorations(matches, activeIndex),
+      };
+    }
+
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field, (s) => s.decorations),
+});
+
+export const SourceEditor = forwardRef<SourceEditorHandle, SourceEditorProps>(function SourceEditor(
+  {
+    docId,
+    value,
+    scrollToLine,
+    onChange,
+    onScrolled,
+    onNotify,
+    onSearchStateChange,
+  },
+  ref,
+) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onNotifyRef = useRef(onNotify);
+  const onSearchStateChangeRef = useRef(onSearchStateChange);
   const externalValueRef = useRef(value);
   const composingRef = useRef(false);
+  const lastFindSigRef = useRef(`${EMPTY_FIND_STATE.total}:${EMPTY_FIND_STATE.activeIndex}:`);
 
   const [selBar, setSelBar] = useState<{
     visible: boolean;
@@ -45,7 +178,106 @@ export function SourceEditor({
 
   onChangeRef.current = onChange;
   onNotifyRef.current = onNotify;
+  onSearchStateChangeRef.current = onSearchStateChange;
   externalValueRef.current = value;
+
+  const emitFindState = (view: EditorView) => {
+    const st = view.state.field(cmFindField, false);
+    if (!st) return;
+    const sig = `${st.matches.length}:${st.activeIndex}:${st.error ?? ''}`;
+    if (sig !== lastFindSigRef.current) {
+      lastFindSigRef.current = sig;
+      onSearchStateChangeRef.current?.({
+        total: st.matches.length,
+        activeIndex: st.activeIndex,
+        error: st.error,
+      });
+    }
+  };
+
+  const scrollActiveIntoView = (view: EditorView) => {
+    const st = view.state.field(cmFindField, false);
+    if (!st || st.activeIndex < 0) return;
+    const active = st.matches[st.activeIndex];
+    if (!active) return;
+    view.dispatch({
+      effects: EditorView.scrollIntoView(active.start, { y: 'center' }),
+    });
+  };
+
+  useImperativeHandle(ref, () => ({
+    getSelectedSingleLineText() {
+      const view = viewRef.current;
+      if (!view) return '';
+      const sel = view.state.selection.main;
+      if (sel.empty) return '';
+      const text = view.state.doc.sliceString(sel.from, sel.to);
+      if (text.includes('\n') || text.length > 80) return '';
+      return text;
+    },
+    setSearch(options, resetIndex = false) {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({
+        effects: cmFindEffect.of({ type: 'set', options, resetIndex }),
+      });
+      emitFindState(view);
+      if (resetIndex) {
+        scrollActiveIntoView(view);
+      }
+    },
+    findNext() {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({ effects: cmFindEffect.of({ type: 'step', delta: 1 }) });
+      emitFindState(view);
+      scrollActiveIntoView(view);
+    },
+    findPrev() {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({ effects: cmFindEffect.of({ type: 'step', delta: -1 }) });
+      emitFindState(view);
+      scrollActiveIntoView(view);
+    },
+    replaceCurrent(replacement: string) {
+      const view = viewRef.current;
+      if (!view) return false;
+      const st = view.state.field(cmFindField, false);
+      if (!st || st.matches.length === 0 || st.activeIndex < 0) return false;
+      const target = st.matches[st.activeIndex];
+      if (!target) return false;
+      const slice = view.state.doc.sliceString(target.start, target.end);
+      const nextText = computeReplacementText(slice, replacement, st.options);
+      view.dispatch({
+        changes: { from: target.start, to: target.end, insert: nextText },
+      });
+      emitFindState(view);
+      scrollActiveIntoView(view);
+      return true;
+    },
+    replaceAll(replacement: string) {
+      const view = viewRef.current;
+      if (!view) return 0;
+      const st = view.state.field(cmFindField, false);
+      if (!st || st.matches.length === 0) return 0;
+      const docStr = view.state.doc.toString();
+      const changes = st.matches.map((m) => ({
+        from: m.start,
+        to: m.end,
+        insert: computeReplacementText(docStr.slice(m.start, m.end), replacement, st.options),
+      }));
+      view.dispatch({ changes });
+      emitFindState(view);
+      return st.matches.length;
+    },
+    clearSearch() {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dispatch({ effects: cmFindEffect.of({ type: 'clear' }) });
+      emitFindState(view);
+    },
+  }));
 
   useEffect(() => {
     const container = hostRef.current;
@@ -94,6 +326,7 @@ export function SourceEditor({
         markdown({ base: markdownLanguage, codeLanguages: languages }),
         EditorView.lineWrapping,
         keymap.of([...defaultKeymap, ...historyKeymap]),
+        cmFindField,
         theme,
         EditorView.domEventHandlers({
           compositionstart: () => {
@@ -128,6 +361,9 @@ export function SourceEditor({
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !composingRef.current) {
             onChangeRef.current(update.state.doc.toString());
+          }
+          if (update.docChanged || update.transactions.some((tr) => tr.effects.some((ef) => ef.is(cmFindEffect)))) {
+            emitFindState(update.view);
           }
           if (update.selectionSet || update.docChanged) {
             const main = update.state.selection.main;
@@ -233,4 +469,4 @@ export function SourceEditor({
       />
     </div>
   );
-}
+});

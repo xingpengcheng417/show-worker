@@ -31,6 +31,14 @@ export interface FileWatchEvent {
   timestamp: number;
 }
 
+export interface WorkspaceFsChangeBatch {
+  workspaceRoot: string;
+  modifiedUris: string[];
+  removedUris: string[];
+  treeChanged: boolean;
+  timestamp: number;
+}
+
 export type LineEnding = 'LF' | 'CRLF';
 export type ViewMode = 'wysiwyg' | 'source';
 export type SyncConflictState = 'none' | 'external_modified' | 'external_deleted';
@@ -344,6 +352,18 @@ export interface ImPublishResult {
   detail: string;
 }
 
+export interface BridgeTaskProgress {
+  target: string;
+  promptId?: string | null;
+  stage: string;
+  message: string;
+  outputChars?: number | null;
+  matchedTier?: string | null;
+  extensionVersion?: string | null;
+  diagnosticSummary?: string | null;
+  updatedAt: string;
+}
+
 export interface DailyBridgeInfo {
   running: boolean;
   port: number;
@@ -352,6 +372,15 @@ export interface DailyBridgeInfo {
   hasPendingPrompt: boolean;
   lastGptSyncAt?: string | null;
   latestReport?: IncomingDailyReport | null;
+  extensionOnline: boolean;
+  connectedExtensionVersion?: string | null;
+  bundledExtensionVersion?: string | null;
+  extensionOutdated: boolean;
+  geminiTabCount: number;
+  chatgptTabCount: number;
+  lastProgress?: BridgeTaskProgress | null;
+  lastDiagnosticSummary?: string | null;
+  lastDiagnosticAt?: string | null;
 }
 
 export interface QuickMemoEntry {

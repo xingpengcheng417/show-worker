@@ -1,4 +1,5 @@
 pub mod desktop;
+pub mod watcher;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

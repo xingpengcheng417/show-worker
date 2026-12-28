@@ -55,6 +55,25 @@ pub struct IncomingDailyReport {
     pub received_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeTaskProgress {
+    pub target: String,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    pub stage: String,
+    pub message: String,
+    #[serde(default)]
+    pub output_chars: Option<usize>,
+    #[serde(default)]
+    pub matched_tier: Option<String>,
+    #[serde(default)]
+    pub extension_version: Option<String>,
+    #[serde(default)]
+    pub diagnostic_summary: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DailyBridgeInfo {
@@ -65,6 +84,15 @@ pub struct DailyBridgeInfo {
     pub has_pending_prompt: bool,
     pub last_gpt_sync_at: Option<String>,
     pub latest_report: Option<IncomingDailyReport>,
+    pub extension_online: bool,
+    pub connected_extension_version: Option<String>,
+    pub bundled_extension_version: Option<String>,
+    pub extension_outdated: bool,
+    pub gemini_tab_count: u32,
+    pub chatgpt_tab_count: u32,
+    pub last_progress: Option<BridgeTaskProgress>,
+    pub last_diagnostic_summary: Option<String>,
+    pub last_diagnostic_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -81,6 +109,13 @@ pub struct DailyBridgeRuntime {
     pub token: String,
     pub gpt_store_path: PathBuf,
     pub extension_dir: Option<PathBuf>,
+    pub bundled_extension_version: Option<String>,
+    pub connected_extension_version: Option<String>,
+    pub gemini_tab_count: u32,
+    pub chatgpt_tab_count: u32,
+    pub last_progress: Option<BridgeTaskProgress>,
+    pub last_diagnostic_summary: Option<String>,
+    pub last_diagnostic_at: Option<String>,
     pub pending_prompt: Option<PendingGeminiPrompt>,
     pub last_gpt_sync_at: Option<String>,
     pub latest_report: Option<IncomingDailyReport>,
@@ -179,6 +214,52 @@ pub fn resolve_extension_dir(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
+pub fn read_bundled_extension_version(dir: Option<&Path>) -> Option<String> {
+    let manifest_path = dir?.join("manifest.json");
+    let raw = fs::read_to_string(manifest_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn parse_semver_parts(raw: &str) -> Vec<u64> {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    cleaned
+        .split('.')
+        .filter_map(|seg| {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u64>().ok()
+            }
+        })
+        .collect()
+}
+
+pub fn compare_semver_older(connected: &str, bundled: &str) -> bool {
+    let left = parse_semver_parts(connected);
+    let right = parse_semver_parts(bundled);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let len = left.len().max(right.len());
+    for i in 0..len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        if a < b {
+            return true;
+        }
+        if a > b {
+            return false;
+        }
+    }
+    false
+}
+
 pub fn start_bridge_server(
     app_handle: AppHandle,
     state: SharedBridgeState,
@@ -189,6 +270,7 @@ pub fn start_bridge_server(
     let token = load_or_create_token(&data_dir);
     let gpt_store_path = data_dir.join("gpt-sessions.json");
     let extension_dir = resolve_extension_dir(resource_dir);
+    let bundled_ext_ver = read_bundled_extension_version(extension_dir.as_deref());
 
     let mut bound_listener: Option<(TcpListener, u16)> = None;
     for port in 27182u16..=27192u16 {
@@ -202,6 +284,7 @@ pub fn start_bridge_server(
         rt.token = token;
         rt.gpt_store_path = gpt_store_path;
         rt.extension_dir = extension_dir;
+        rt.bundled_extension_version = bundled_ext_ver;
         if let Some((_, port)) = &bound_listener {
             rt.running = true;
             rt.port = *port;
@@ -373,6 +456,19 @@ struct GptPushPayload {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BridgeProgressPayload {
+    target: Option<String>,
+    prompt_id: Option<String>,
+    stage: String,
+    message: String,
+    output_chars: Option<usize>,
+    matched_tier: Option<String>,
+    extension_version: Option<String>,
+    diagnostic_summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReportPushPayload {
     markdown: String,
     date_label: Option<String>,
@@ -439,26 +535,119 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
             let gemini_tabs_opt = parse_query_u32(&req.query, "geminiTabs");
             let chatgpt_tabs_opt = parse_query_u32(&req.query, "chatgptTabs");
             let source_hint = parse_query_str(&req.query, "source").unwrap_or("");
-            let pending = if let Ok(mut rt) = state.lock() {
+            let ext_ver_opt = parse_query_str(&req.query, "extVer")
+                .map(|raw| {
+                    urlencoding::decode(raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.to_string())
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (pending, bundled_ver) = if let Ok(mut rt) = state.lock() {
                 rt.last_extension_seen_ms = now_ms;
+                if let Some(ver) = ext_ver_opt {
+                    rt.connected_extension_version = Some(ver);
+                }
                 match gemini_tabs_opt {
-                    Some(n) if n > 0 => rt.last_gemini_tab_seen_ms = now_ms,
-                    Some(0) => rt.last_gemini_tab_seen_ms = 0,
-                    _ if source_hint == "gemini" => rt.last_gemini_tab_seen_ms = now_ms,
+                    Some(n) if n > 0 => {
+                        rt.gemini_tab_count = n;
+                        rt.last_gemini_tab_seen_ms = now_ms;
+                    }
+                    Some(0) => {
+                        rt.gemini_tab_count = 0;
+                        rt.last_gemini_tab_seen_ms = 0;
+                    }
+                    _ if source_hint == "gemini" => {
+                        if rt.gemini_tab_count == 0 {
+                            rt.gemini_tab_count = 1;
+                        }
+                        rt.last_gemini_tab_seen_ms = now_ms;
+                    }
                     _ => {}
                 }
                 match chatgpt_tabs_opt {
-                    Some(n) if n > 0 => rt.last_chatgpt_tab_seen_ms = now_ms,
-                    Some(0) => rt.last_chatgpt_tab_seen_ms = 0,
-                    _ if source_hint == "chatgpt" => rt.last_chatgpt_tab_seen_ms = now_ms,
+                    Some(n) if n > 0 => {
+                        rt.chatgpt_tab_count = n;
+                        rt.last_chatgpt_tab_seen_ms = now_ms;
+                    }
+                    Some(0) => {
+                        rt.chatgpt_tab_count = 0;
+                        rt.last_chatgpt_tab_seen_ms = 0;
+                    }
+                    _ if source_hint == "chatgpt" => {
+                        if rt.chatgpt_tab_count == 0 {
+                            rt.chatgpt_tab_count = 1;
+                        }
+                        rt.last_chatgpt_tab_seen_ms = now_ms;
+                    }
                     _ => {}
                 }
-                rt.pending_prompt.clone()
+                (rt.pending_prompt.clone(), rt.bundled_extension_version.clone())
             } else {
-                None
+                (None, None)
             };
-            let body = serde_json::json!({ "ok": true, "pendingPrompt": pending }).to_string();
+            let body = serde_json::json!({
+                "ok": true,
+                "pendingPrompt": pending,
+                "bundledExtensionVersion": bundled_ver,
+            })
+            .to_string();
             send_http_response(&mut stream, 200, "OK", origin, &body);
+        }
+        ("POST", "/api/bridge/progress") => {
+            let parsed = serde_json::from_slice::<BridgeProgressPayload>(&req.body);
+            match parsed {
+                Ok(p) => {
+                    let now_ms = Local::now().timestamp_millis();
+                    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    let target = match p.target.as_deref().map(str::trim) {
+                        Some("chatgpt") | Some("gpt") => "chatgpt".to_string(),
+                        _ => "gemini".to_string(),
+                    };
+                    let ext_ver = p
+                        .extension_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let diag = p
+                        .diagnostic_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+
+                    let progress = BridgeTaskProgress {
+                        target,
+                        prompt_id: p.prompt_id,
+                        stage: p.stage.trim().to_string(),
+                        message: p.message.trim().to_string(),
+                        output_chars: p.output_chars,
+                        matched_tier: p.matched_tier,
+                        extension_version: ext_ver.clone(),
+                        diagnostic_summary: diag.clone(),
+                        updated_at: now_str.clone(),
+                    };
+
+                    if let Ok(mut rt) = state.lock() {
+                        rt.last_extension_seen_ms = now_ms;
+                        if let Some(v) = ext_ver {
+                            rt.connected_extension_version = Some(v);
+                        }
+                        if let Some(d) = diag {
+                            rt.last_diagnostic_summary = Some(d);
+                            rt.last_diagnostic_at = Some(now_str);
+                        }
+                        rt.last_progress = Some(progress.clone());
+                    }
+                    let _ = app_handle.emit("showworker://bridge-progress", &progress);
+                    send_http_response(&mut stream, 200, "OK", origin, r#"{"ok":true}"#);
+                }
+                Err(e) => {
+                    let body = serde_json::json!({ "ok": false, "error": format!("JSON 解析失败: {e}") }).to_string();
+                    send_http_response(&mut stream, 400, "Bad Request", origin, &body);
+                }
+            }
         }
         ("POST", "/api/bridge/prompt-consumed") => {
             let parsed = serde_json::from_slice::<PromptConsumedPayload>(&req.body);
@@ -590,12 +779,43 @@ fn handle_connection(mut stream: TcpStream, state: SharedBridgeState, app_handle
                         id: format!("report-{}", Local::now().timestamp_millis()),
                         date_label,
                         markdown: trimmed.to_string(),
-                        source_url: payload.source_url,
+                        source_url: payload.source_url.clone(),
                         auto_save: payload.auto_save,
-                        received_at: now_str,
+                        received_at: now_str.clone(),
                     };
+                    let completed_target = payload
+                        .source_url
+                        .as_deref()
+                        .map(|u| {
+                            let lower = u.to_ascii_lowercase();
+                            if lower.contains("chatgpt.com") || lower.contains("openai.com") {
+                                "chatgpt"
+                            } else {
+                                "gemini"
+                            }
+                        })
+                        .unwrap_or("gemini")
+                        .to_string();
+                    let char_count = trimmed.chars().count();
+                    let mut completed_progress: Option<BridgeTaskProgress> = None;
                     if let Ok(mut rt) = state.lock() {
                         rt.latest_report = Some(report.clone());
+                        let prog = BridgeTaskProgress {
+                            target: completed_target,
+                            prompt_id: None,
+                            stage: "completed".to_string(),
+                            message: format!("已自动回传 {char_count} 字，正在保存并打开..."),
+                            output_chars: Some(char_count),
+                            matched_tier: rt.last_progress.as_ref().and_then(|p| p.matched_tier.clone()),
+                            extension_version: rt.connected_extension_version.clone(),
+                            diagnostic_summary: None,
+                            updated_at: now_str,
+                        };
+                        rt.last_progress = Some(prog.clone());
+                        completed_progress = Some(prog);
+                    }
+                    if let Some(prog) = completed_progress {
+                        let _ = app_handle.emit("showworker://bridge-progress", &prog);
                     }
                     let _ = app_handle.emit("showworker://daily-report-received", &report);
                     let body = serde_json::json!({ "ok": true, "reportId": report.id }).to_string();
@@ -636,5 +856,35 @@ mod tests {
         let t = generate_random_token();
         assert_eq!(t.len(), 32);
         assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn semver_older_comparison_handles_bounds() {
+        assert!(compare_semver_older("1.3.2", "1.3.3"));
+        assert!(compare_semver_older("v1.3.2", "1.3.3"));
+        assert!(compare_semver_older("1.3", "1.3.1"));
+        assert!(!compare_semver_older("1.3.3", "1.3.3"));
+        assert!(!compare_semver_older("1.10.0", "1.3.3"));
+        assert!(!compare_semver_older("2.0.0", "1.9.9"));
+        assert!(!compare_semver_older("", "1.3.3"));
+    }
+
+    #[test]
+    fn reads_bundled_extension_manifest_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "showworker_ext_ver_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), r#"{"version":"1.3.3"}"#).unwrap();
+        assert_eq!(
+            read_bundled_extension_version(Some(&dir)).as_deref(),
+            Some("1.3.3")
+        );
+        assert_eq!(read_bundled_extension_version(None), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

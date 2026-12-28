@@ -19,6 +19,7 @@ pub struct AppState {
     pub pending_open_file: Mutex<Option<PathBuf>>,
     pub daily_bridge: SharedBridgeState,
     pub tray_state: SharedTrayState,
+    pub workspace_watcher: storage::watcher::SharedWorkspaceWatcher,
 }
 
 impl Default for AppState {
@@ -29,6 +30,7 @@ impl Default for AppState {
             pending_open_file: Mutex::new(None),
             daily_bridge: bridge::new_shared_state(),
             tray_state: tray::new_shared_tray_state(),
+            workspace_watcher: storage::watcher::new_shared_watcher(),
         }
     }
 }
@@ -97,6 +99,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::workspace_default,
             commands::workspace_open,
+            commands::workspace_watch,
             commands::take_pending_open_file,
             commands::open_file_context,
             commands::fs_list_tree,

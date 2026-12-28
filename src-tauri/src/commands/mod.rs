@@ -1,4 +1,4 @@
-use crate::daily::bridge::{DailyBridgeInfo, PendingGeminiPrompt};
+use crate::daily::bridge::{self, BridgeTaskProgress, DailyBridgeInfo, PendingGeminiPrompt};
 use crate::daily::generator::{
     self, DetectedGeneratorProvider, DirectGeneratePayload, DirectGenerateResult,
 };
@@ -66,13 +66,25 @@ pub fn workspace_default(app: tauri::AppHandle, state: State<'_, AppState>) -> R
 
     let ws = DesktopFsAdapter.open_workspace(&doc_dir)?;
     if let Ok(mut roots) = state.workspace_roots.lock() {
-        roots.push(PathBuf::from(&ws.root_uri));
+        let root_path = PathBuf::from(&ws.root_uri);
+        if !roots.contains(&root_path) {
+            roots.push(root_path);
+        }
     }
+    let _ = crate::storage::watcher::watch_workspace(
+        &state.workspace_watcher,
+        app,
+        &PathBuf::from(&ws.root_uri),
+    );
     Ok(ws)
 }
 
 #[tauri::command]
-pub fn workspace_open(path: String, state: State<'_, AppState>) -> Result<Workspace, String> {
+pub fn workspace_open(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Workspace, String> {
     let ws = DesktopFsAdapter.open_workspace(&PathBuf::from(&path))?;
     if let Ok(mut roots) = state.workspace_roots.lock() {
         let root_path = PathBuf::from(&ws.root_uri);
@@ -80,7 +92,25 @@ pub fn workspace_open(path: String, state: State<'_, AppState>) -> Result<Worksp
             roots.push(root_path);
         }
     }
+    let _ = crate::storage::watcher::watch_workspace(
+        &state.workspace_watcher,
+        app,
+        &PathBuf::from(&ws.root_uri),
+    );
     Ok(ws)
+}
+
+#[tauri::command]
+pub fn workspace_watch(
+    app: tauri::AppHandle,
+    root_uri: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::storage::watcher::watch_workspace(
+        &state.workspace_watcher,
+        app,
+        &PathBuf::from(&root_uri),
+    )
 }
 
 #[tauri::command]
@@ -91,6 +121,7 @@ pub fn take_pending_open_file(state: State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 pub fn open_file_context(
+    app: tauri::AppHandle,
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<OpenFileContextResult, String> {
@@ -109,6 +140,11 @@ pub fn open_file_context(
             roots.push(root_path);
         }
     }
+    let _ = crate::storage::watcher::watch_workspace(
+        &state.workspace_watcher,
+        app,
+        &PathBuf::from(&ws.root_uri),
+    );
     Ok(OpenFileContextResult {
         workspace: ws,
         file_uri: normalize_path_str(&canonical_file),
@@ -136,8 +172,17 @@ pub fn doc_read(uri: String, state: State<'_, AppState>) -> Result<DocReadPayloa
 }
 
 #[tauri::command]
-pub fn doc_write_atomic(payload: WriteDocPayload) -> Result<WriteDocResult, String> {
-    DesktopFsAdapter.write_doc_atomic(&payload)
+pub fn doc_write_atomic(
+    payload: WriteDocPayload,
+    state: State<'_, AppState>,
+) -> Result<WriteDocResult, String> {
+    let target = PathBuf::from(&payload.uri);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &target);
+    let res = DesktopFsAdapter.write_doc_atomic(&payload);
+    if res.is_ok() {
+        crate::storage::watcher::record_self_write(&state.workspace_watcher, &target);
+    }
+    res
 }
 
 #[tauri::command]
@@ -147,18 +192,28 @@ pub fn doc_create(
     initial_content: String,
     state: State<'_, AppState>,
 ) -> Result<FileNode, String> {
+    let expected_name = if file_name.ends_with(".md") {
+        file_name.clone()
+    } else {
+        format!("{file_name}.md")
+    };
+    let expected_path = PathBuf::from(&parent_dir_uri).join(&expected_name);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &expected_path);
     let node =
         DesktopFsAdapter.create_doc(&PathBuf::from(parent_dir_uri), &file_name, &initial_content)?;
+    let p = PathBuf::from(&node.uri);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &p);
     if let Ok(mut map) = state.doc_paths.lock() {
-        let p = PathBuf::from(&node.uri);
         map.insert(make_doc_id(&node.uri), fs::canonicalize(&p).unwrap_or(p));
     }
     Ok(node)
 }
 
 #[tauri::command]
-pub fn fs_delete(uri: String) -> Result<(), String> {
-    DesktopFsAdapter.delete_node(&PathBuf::from(uri))
+pub fn fs_delete(uri: String, state: State<'_, AppState>) -> Result<(), String> {
+    let p = PathBuf::from(&uri);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &p);
+    DesktopFsAdapter.delete_node(&p)
 }
 
 #[tauri::command]
@@ -167,10 +222,13 @@ pub fn fs_rename(
     new_name: String,
     state: State<'_, AppState>,
 ) -> Result<FileNode, String> {
-    let node = DesktopFsAdapter.rename_node(&PathBuf::from(uri), &new_name)?;
+    let old_path = PathBuf::from(&uri);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &old_path);
+    let node = DesktopFsAdapter.rename_node(&old_path, &new_name)?;
+    let p = PathBuf::from(&node.uri);
+    crate::storage::watcher::record_self_write(&state.workspace_watcher, &p);
     if node.kind == "file" {
         if let Ok(mut map) = state.doc_paths.lock() {
-            let p = PathBuf::from(&node.uri);
             map.insert(make_doc_id(&node.uri), fs::canonicalize(&p).unwrap_or(p));
         }
     }
@@ -751,10 +809,22 @@ pub fn daily_delete_gpt_session(
 
 #[tauri::command]
 pub fn daily_get_bridge_info(state: State<'_, AppState>) -> Result<DailyBridgeInfo, String> {
-    let rt = state
+    let mut rt = state
         .daily_bridge
         .lock()
         .map_err(|_| "无法访问桥接服务状态".to_string())?;
+    if rt.bundled_extension_version.is_none() {
+        rt.bundled_extension_version =
+            bridge::read_bundled_extension_version(rt.extension_dir.as_deref());
+    }
+    let extension_online = rt.has_live_extension();
+    let extension_outdated = match (
+        rt.connected_extension_version.as_deref(),
+        rt.bundled_extension_version.as_deref(),
+    ) {
+        (Some(conn), Some(bundled)) => bridge::compare_semver_older(conn, bundled),
+        _ => false,
+    };
     Ok(DailyBridgeInfo {
         running: rt.running,
         port: rt.port,
@@ -766,11 +836,21 @@ pub fn daily_get_bridge_info(state: State<'_, AppState>) -> Result<DailyBridgeIn
         has_pending_prompt: rt.pending_prompt.is_some(),
         last_gpt_sync_at: rt.last_gpt_sync_at.clone(),
         latest_report: rt.latest_report.clone(),
+        extension_online,
+        connected_extension_version: rt.connected_extension_version.clone(),
+        bundled_extension_version: rt.bundled_extension_version.clone(),
+        extension_outdated,
+        gemini_tab_count: rt.gemini_tab_count,
+        chatgpt_tab_count: rt.chatgpt_tab_count,
+        last_progress: rt.last_progress.clone(),
+        last_diagnostic_summary: rt.last_diagnostic_summary.clone(),
+        last_diagnostic_at: rt.last_diagnostic_at.clone(),
     })
 }
 
 #[tauri::command]
 pub fn daily_queue_gemini_prompt(
+    app: tauri::AppHandle,
     date_label: String,
     prompt: String,
     auto_submit: bool,
@@ -802,6 +882,7 @@ pub fn daily_queue_gemini_prompt(
         .unwrap_or((false, false));
     // 只要检测到已有目标标签页或浏览器扩展在线，就交由扩展复用已有标签页（或仅在 0 标签页时由扩展打开唯一标签页），避免系统强制新开重复标签页
     let extension_delegated = has_existing_tab || has_live_ext;
+    let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let item = PendingGeminiPrompt {
         prompt_id: format!("prompt-{}", Local::now().timestamp_millis()),
         target: resolved_target.clone(),
@@ -812,13 +893,26 @@ pub fn daily_queue_gemini_prompt(
         reused_existing_tab: extension_delegated,
         task_kind: Some(resolved_kind.clone()),
         request_id: request_id.clone(),
-        created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        created_at: now_str.clone(),
+    };
+    let queued_progress = BridgeTaskProgress {
+        target: resolved_target.clone(),
+        prompt_id: Some(item.prompt_id.clone()),
+        stage: "queued".to_string(),
+        message: "已派发至浏览器伴侣扩展，等待网页端响应...".to_string(),
+        output_chars: None,
+        matched_tier: None,
+        extension_version: None,
+        diagnostic_summary: None,
+        updated_at: now_str,
     };
     if let Ok(mut rt) = state.daily_bridge.lock() {
         rt.active_task_kind = Some(resolved_kind);
         rt.active_request_id = request_id;
         rt.pending_prompt = Some(item.clone());
+        rt.last_progress = Some(queued_progress.clone());
     }
+    let _ = app.emit("showworker://bridge-progress", &queued_progress);
     if open_browser && !extension_delegated {
         let url = if resolved_target == "chatgpt" {
             "https://chatgpt.com/"
@@ -933,7 +1027,9 @@ pub async fn daily_save_report(
     date_label: String,
     markdown_content: String,
     report_kind: Option<String>,
+    state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let watcher = std::sync::Arc::clone(&state.workspace_watcher);
     tauri::async_runtime::spawn_blocking(move || {
         let trimmed = markdown_content.trim();
         if trimmed.is_empty() {
@@ -976,8 +1072,10 @@ pub async fn daily_save_report(
             safe_label
         };
         let out_file = target_dir.join(format!("{base_name}-{suffix}.md"));
+        crate::storage::watcher::record_self_write(&watcher, &out_file);
         fs::write(&out_file, format!("{trimmed}\n").as_bytes())
             .map_err(|e| format!("保存{suffix}文件失败: {e}"))?;
+        crate::storage::watcher::record_self_write(&watcher, &out_file);
         Ok(normalize_path_str(&out_file))
     })
     .await
