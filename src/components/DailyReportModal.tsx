@@ -944,6 +944,58 @@ export function DailyReportModal({
     onNotify,
   ]);
 
+  useEffect(() => {
+    if (!open || !isTauriRuntime) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<BridgeTaskProgress>('showworker://bridge-progress', (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      setLiveBridgeProgress(payload);
+      if (payload.diagnosticSummary) {
+        setBridgeInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                lastDiagnosticSummary: payload.diagnosticSummary,
+                lastDiagnosticAt: payload.updatedAt,
+              }
+            : prev,
+        );
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || (!showBridgePanel && !waitingWebTarget)) return;
+    const timer = setInterval(() => {
+      void getDailyBridgeInfo()
+        .then((info) => {
+          if (info) setBridgeInfo(info);
+        })
+        .catch(() => undefined);
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [open, showBridgePanel, waitingWebTarget]);
+
+  useEffect(() => {
+    if (!waitingWebTarget || !waitingStartedAt) {
+      setWaitingElapsedSec(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setWaitingElapsedSec(Math.floor((Date.now() - waitingStartedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [waitingWebTarget, waitingStartedAt]);
+
   if (!open) return null;
 
   const updateRedaction = (patch: Partial<DailyRedactionConfig>) => {
@@ -1262,58 +1314,6 @@ export function DailyReportModal({
       onNotify(`发送到网页端 ${label} 失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
-
-  useEffect(() => {
-    if (!open || !isTauriRuntime) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    listen<BridgeTaskProgress>('showworker://bridge-progress', (event) => {
-      const payload = event.payload;
-      if (!payload) return;
-      setLiveBridgeProgress(payload);
-      if (payload.diagnosticSummary) {
-        setBridgeInfo((prev) =>
-          prev
-            ? {
-                ...prev,
-                lastDiagnosticSummary: payload.diagnosticSummary,
-                lastDiagnosticAt: payload.updatedAt,
-              }
-            : prev,
-        );
-      }
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open || (!showBridgePanel && !waitingWebTarget)) return;
-    const timer = setInterval(() => {
-      void getDailyBridgeInfo()
-        .then((info) => {
-          if (info) setBridgeInfo(info);
-        })
-        .catch(() => undefined);
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [open, showBridgePanel, waitingWebTarget]);
-
-  useEffect(() => {
-    if (!waitingWebTarget || !waitingStartedAt) {
-      setWaitingElapsedSec(0);
-      return;
-    }
-    const timer = setInterval(() => {
-      setWaitingElapsedSec(Math.floor((Date.now() - waitingStartedAt) / 1000));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [waitingWebTarget, waitingStartedAt]);
 
   const latestDiagnosticSummary =
     liveBridgeProgress?.diagnosticSummary || bridgeInfo?.lastDiagnosticSummary || '';
